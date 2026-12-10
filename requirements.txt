@@ -1,0 +1,7 @@
+# niu_app 运行依赖（最小集）
+# - requests: 雀手/千牛 HTTP 接口调用
+# - playwright: 风控验证时通过 CDP 接管本机 Chrome（不依赖 playwright 自带浏览器）
+# - filelock: app_store.json 跨进程写锁（缺失时内部会退化为进程内锁）
+requests==2.34.2
+playwright==1.61.0
+filelock==4.3.3

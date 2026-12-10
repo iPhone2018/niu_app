@@ -1,0 +1,48 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.env
+
+# ===== 运行产物（日志 / store / json / jsonl / 数据库） =====
+# 说明：源码模式下这些产物统一落在 niu_app/ 下，这里同时覆盖根目录与 niu_app/ 两处。
+log/
+logs/
+data/
+niu_app/log/
+niu_app/logs/
+niu_app/data/
+
+app_store.json
+app_store.json.*
+account_store.json
+account_store.json.*
+niu_app/app_store.json
+niu_app/app_store.json.*
+niu_app/account_store.json
+niu_app/account_store.json.*
+
+*.jsonl
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+taobao_cookies_*.json
+update_memo_capture.json
+
+# ===== 构建 / 打包 =====
+build/
+dist/
+*.spec
+.wdm/
+
+# ===== IDE / 工具 =====
+.vscode/
+.idea/
+.codefree/
+.codefree-mem/
+.DS_Store

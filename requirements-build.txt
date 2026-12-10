@@ -1,0 +1,8 @@
+# niu_app 打包（PyInstaller）所需的最小运行依赖。
+# 说明：项目根的 requirements.txt 是整机 pip freeze 快照，包含 mitmproxy-macos、
+# adbutils、uiautomator2、matplotlib 等与本程序无关的包，其中 mitmproxy-macos
+# 在 Windows 上无法安装，因此 CI 只安装本文件。
+# playwright 用于风控验证时通过 CDP 接管本机 Chrome（connect_over_cdp），
+# 不依赖 playwright 下载的浏览器；greenlet/pyee 由 playwright 自动带入。
+requests==2.34.2
+playwright==1.61.0
