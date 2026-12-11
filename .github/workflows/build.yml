@@ -1,7 +1,7 @@
 # 适配 niu_app（雀手/千牛 订单地址更新与核对工具）的 GitHub Actions 构建流程。
 #
 # 与示例 build.yaml 的差异（均为适配本工程）：
-#   1. 入口是项目根的 run.py（它把项目根加入 sys.path 后调用 niu_app.app.main）。
+#   1. 入口是项目根的 run.py（扁平化布局，它把项目根加入 sys.path 后调用 app.main）。
 #   2. 依赖只装 requirements-build.txt：项目根的 requirements.txt 是整机
 #      pip freeze 快照，含 mitmproxy-macos 等 Windows 无法安装的包。
 #   3. 追加 --collect-all playwright：playwright 的 node driver 是包内数据，

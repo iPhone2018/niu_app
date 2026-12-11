@@ -10,9 +10,9 @@ import urllib.parse
 
 import requests
 
-from . import config, store
-from .common import (check_stop, log, qn_login_begin, qn_login_end,
-                     qn_login_wait, safe_sleep)
+import config, store
+from common import (check_stop, log, qn_login_begin, qn_login_end,
+                    qn_login_wait, safe_sleep)
 
 # ==================== 风控特征 ====================
 _RISK_STRONG = (
@@ -395,7 +395,7 @@ class QnSession:
             qn_login_end(self.qn)
 
     def _trigger_verify_once(self, verify_url: str = "", session=None):
-        from . import browser
+        import browser
         acc = store.get_qn_accounts().get(self.qn, {}) or {}
         pwd = acc.get("password", "")
         chrome = store.get_settings().get("chrome_path", "")

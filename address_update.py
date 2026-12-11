@@ -10,9 +10,9 @@ import json
 import re
 from datetime import datetime
 
-from . import store, update_records
-from .common import TaskStoppedException, check_stop, safe_sleep
-from .common import log as _base_log
+import store, update_records
+from common import TaskStoppedException, check_stop, safe_sleep
+from common import log as _base_log
 
 
 def log(msg):
@@ -21,8 +21,8 @@ def log(msg):
     stripped = s.lstrip("\n")
     lead = s[:len(s) - len(stripped)]
     _base_log(lead + "[更新] " + stripped)
-from .qn_client import NeedVerifyException, QnSession, is_valid_parsed_address
-from .qz_client import QzClient
+from qn_client import NeedVerifyException, QnSession, is_valid_parsed_address
+from qz_client import QzClient
 
 
 _PHONE_RE = re.compile(r"1[3-9]\d{9}")
@@ -231,7 +231,7 @@ def _ensure_qn_cookies(qn_session, qn: str) -> bool:
     """
     if qn_session.has_cookies():
         return True
-    from . import config
+    import config
     log(f"[!] 千牛账号 {qn} 无可用 Cookie（登录可能失效），"
         f"自动打开浏览器完成登录/验证...")
     ok = False

@@ -9,22 +9,15 @@ env/
 .env
 
 # ===== 运行产物（日志 / store / json / jsonl / 数据库） =====
-# 说明：源码模式下这些产物统一落在 niu_app/ 下，这里同时覆盖根目录与 niu_app/ 两处。
+# 说明：扁平化布局下，运行产物统一落在项目根目录（与 run.py 同级）。
 log/
 logs/
 data/
-niu_app/log/
-niu_app/logs/
-niu_app/data/
 
 app_store.json
 app_store.json.*
 account_store.json
 account_store.json.*
-niu_app/app_store.json
-niu_app/app_store.json.*
-niu_app/account_store.json
-niu_app/account_store.json.*
 
 *.jsonl
 *.db

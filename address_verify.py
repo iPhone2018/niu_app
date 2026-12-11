@@ -16,9 +16,9 @@ from datetime import datetime, timedelta
 
 import requests
 
-from . import config, store
-from .common import check_stop
-from .common import log as _base_log
+import config, store
+from common import check_stop
+from common import log as _base_log
 
 
 def log(msg):
@@ -329,7 +329,7 @@ def push_memo(qz: str, refund_id: str, memo: str) -> bool:
         log(f"[MOCK] 跳过备注同步接口：雀手={qz} 退款单={refund_id} "
             f"备注={memo!r}")
         return True
-    from .qz_client import QzClient
+    from qz_client import QzClient
     client = QzClient.from_store(qz)
     if not client.ensure_alive():
         log(f"[!] 备注同步失败：雀手 {qz} 登录已失效")
@@ -504,7 +504,7 @@ def _resolve_shop_ids(client, qz: str, shop: str) -> list:
 
 def _verify_one_shop(qz: str, shop: str, start_date: str, end_date: str,
                      stats: dict):
-    from .qz_client import QzClient
+    from qz_client import QzClient
 
     client = QzClient.from_store(qz)
     if not client.ensure_alive():

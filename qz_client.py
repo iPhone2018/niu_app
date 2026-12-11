@@ -5,8 +5,8 @@ import json
 
 import requests
 
-from . import config, store
-from .common import check_stop, log, qz_relogin_lock, request_with_retry, safe_sleep
+import config, store
+from common import check_stop, log, qz_relogin_lock, request_with_retry, safe_sleep
 
 
 class QzClient:

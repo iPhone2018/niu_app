@@ -16,8 +16,8 @@ import sys
 import tempfile
 import time
 
-from . import config, slider, store
-from .common import BROWSER_LOCK, TaskStoppedException, check_stop, log, safe_sleep
+import config, slider, store
+from common import BROWSER_LOCK, TaskStoppedException, check_stop, log, safe_sleep
 
 # 端口注册表放 HOME 下，跨进程共享
 _SHARED_DIR = os.path.join(os.path.expanduser("~"), ".niu_port_registry")

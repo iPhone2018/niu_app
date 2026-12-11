@@ -8,13 +8,12 @@ from datetime import datetime, timedelta
 from queue import Empty
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
 
-from . import (address_update, address_verify, browser, config,
-               store, update_records)
-from .common import LOG_QUEUE, NOTIFY_QUEUE, STOP_EVENT
-from .common import TaskStoppedException, log, notify
-from .monitor import Monitor
-from .qn_client import QnSession
-from .qz_client import QzClient
+import address_update, address_verify, browser, config, store, update_records
+from common import LOG_QUEUE, NOTIFY_QUEUE, STOP_EVENT
+from common import TaskStoppedException, log, notify
+from monitor import Monitor
+from qn_client import QnSession
+from qz_client import QzClient
 
 STATUS_OK = "已登录"
 STATUS_NO = "未登录"
@@ -539,7 +538,7 @@ class App:
         self._bg(work)
 
     def _startup_login_qz(self, qz: str, pwd: str) -> bool:
-        from .common import qz_relogin_lock
+        from common import qz_relogin_lock
         log(f"[启动] 雀手登录：{qz}")
         client = QzClient()
         # 与监测/业务自愈/手动登录互斥：避免同一账号并发登录互相覆盖 Cookie 快照
@@ -677,7 +676,7 @@ class App:
             self._login_qz_bg(qz_list)
 
     def _login_qz_bg(self, qz_list):
-        from .common import qz_relogin_lock
+        from common import qz_relogin_lock
 
         def work():
             for qz in qz_list:

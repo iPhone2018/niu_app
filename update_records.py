@@ -12,7 +12,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 
-from . import config
+import config
 
 RESULT_SUCCESS = "success"
 RESULT_FAIL = "fail"

@@ -12,11 +12,11 @@
 import threading
 import time
 
-from . import config, store
-from .common import (BROWSER_LOCK, TaskStoppedException, log, notify,
-                     qn_login_begin, qn_login_end, qz_relogin_lock)
-from .qn_client import QnSession
-from .qz_client import QzClient
+import config, store
+from common import (BROWSER_LOCK, TaskStoppedException, log, notify,
+                    qn_login_begin, qn_login_end, qz_relogin_lock)
+from qn_client import QnSession
+from qz_client import QzClient
 
 
 class Monitor(threading.Thread):
@@ -201,8 +201,8 @@ class Monitor(threading.Thread):
         log(f"[监测] 千牛 {qn} 登录态失效，自动弹出无痕浏览器重新登录（限时等待）...")
         log("*" * 60)
         try:
-            from . import browser
-            from .qn_client import _merge_cookies
+            import browser
+            from qn_client import _merge_cookies
             # 「store 快照 + 探测会话最新 Cookie」合并注入：若只是风控/需验证
             # （Cookie 其实仍有效），窗口打开即为已登录态，只需完成滑动/短信验证，
             # 不会重复账号密码登录；Cookie 真过期时浏览器会回退到账号密码登录。

@@ -17,8 +17,8 @@ import os
 import random
 import time
 
-from . import config
-from .common import check_stop, TaskStoppedException
+import config
+from common import check_stop, TaskStoppedException
 
 # 失败取证目录：滑块连续失败时保存截图与 iframe HTML，便于定位是「没拖动」
 # 还是「服务端判定轨迹异常」。

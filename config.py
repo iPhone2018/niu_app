@@ -5,8 +5,8 @@ import os
 import sys
 
 # ==================== 路径 ====================
-# 本文件位于 <project>/niu_app/config.py，项目根目录为其上级
-_SRC_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 本文件位于项目根目录（扁平化布局：config.py 与 run.py 同级）
+_SRC_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if getattr(sys, "frozen", False):
     # PyInstaller 打包后的 exe：__file__ 指向临时解包目录（_MEIPASS），
     # 数据/日志必须落在 exe 所在目录，否则每次启动都读不到上次的数据。
@@ -14,27 +14,43 @@ if getattr(sys, "frozen", False):
     APP_DIR = BASE_DIR
 else:
     BASE_DIR = _SRC_BASE_DIR
-    # 源码模式：日志、store 等运行产物（*.json / *.jsonl / log/）统一落在
-    # niu_app/ 下，避免污染仓库根目录，便于 .gitignore 统一排除。
-    APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+    # 源码模式：日志、store 等运行产物（*.json / *.jsonl / log/ / data/）统一落在
+    # 项目根目录（即程序目录）下，由 .gitignore 统一排除。
+    APP_DIR = _SRC_BASE_DIR
+DATA_DIR = os.path.join(APP_DIR, "data")
 STORE_FILE = os.path.join(APP_DIR, "app_store.json")
 LEGACY_STORE_FILE = os.path.join(APP_DIR, "account_store.json")
 STORE_LOCK_FILE = STORE_FILE + ".lock"
 
-# 源码模式首次运行时，把仓库根目录的历史 store 迁移到 APP_DIR（agent 目录），
-# 避免升级后读到空 store 丢失已保存的账号/店铺/设置。复制而非移动，保留原文件。
+# 源码模式首次运行时，把旧版「niu_app/ 子目录」布局下的历史 store / data 迁移到
+# 新的扁平化根目录，避免升级后读到空 store、丢数据库。复制而非移动，保留原文件。
 if not getattr(sys, "frozen", False):
     import shutil as _shutil
 
+    _legacy_app_dir = os.path.join(BASE_DIR, "niu_app")
+
     for _name in ("app_store.json", "account_store.json"):
         _new_path = os.path.join(APP_DIR, _name)
-        _old_path = os.path.join(BASE_DIR, _name)
+        _old_path = os.path.join(_legacy_app_dir, _name)
         if (not os.path.exists(_new_path)) and os.path.exists(_old_path):
             try:
                 _shutil.copy2(_old_path, _new_path)
             except Exception:
                 pass
+
+    # 旧版数据库在 niu_app/data/ 下，新版统一到根目录 data/：
+    # 新位置缺失时从旧位置复制（复制保留原文件，避免升级丢历史记录库）。
+    _old_data_dir = os.path.join(_legacy_app_dir, "data")
+    if os.path.isdir(_old_data_dir):
+        for _db in ("verify_result.db", "update_records.db"):
+            _new_db = os.path.join(DATA_DIR, _db)
+            _old_db = os.path.join(_old_data_dir, _db)
+            if (not os.path.exists(_new_db)) and os.path.exists(_old_db):
+                try:
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    _shutil.copy2(_old_db, _new_db)
+                except Exception:
+                    pass
 
 # 所有账号共用一张 result 查询库（模块三）
 RESULT_DB_FILE = os.path.join(DATA_DIR, "verify_result.db")

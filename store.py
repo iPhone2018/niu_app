@@ -6,7 +6,7 @@ import json
 import os
 import threading
 
-from . import config
+import config
 
 try:
     from filelock import FileLock
