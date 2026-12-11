@@ -59,6 +59,13 @@ RESULT_DB_FILE = os.path.join(DATA_DIR, "verify_result.db")
 UPDATE_RECORD_DB_FILE = os.path.join(DATA_DIR, "update_records.db")
 UPDATE_RECORD_KEEP_DAYS = int(os.environ.get("NIU_UPDATE_RECORD_KEEP_DAYS", "90"))
 
+# 千牛经营诊断明细库（商品负反馈率-首次品退 / 48小时揽收及时率-未及时揽收）：
+# 独立库文件，与 update_records / verify_result 完全隔离，避免影响既有功能。
+DIAGNOSIS_DB_FILE = os.path.join(DATA_DIR, "diagnosis_records.db")
+# 采集接口每完成一次调用后的间隔秒数（避免风控）。仅用于诊断采集循环，
+# 不改变 QN_ORDER_QUERY_MIN_INTERVAL / QN_API_MIN_INTERVAL 的全局节流语义。
+DIAGNOSIS_FETCH_INTERVAL = int(os.environ.get("NIU_DIAGNOSIS_FETCH_INTERVAL", "30"))
+
 # ==================== 常量 ====================
 DEBUG_PORT_RANGE = (9222, 9322)
 RECORD_KEEP_DAYS = 30  # 数据保留一个月

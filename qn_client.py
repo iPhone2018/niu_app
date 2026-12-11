@@ -152,6 +152,22 @@ def _resp_text(resp) -> str:
         return ""
 
 
+def _parse_jsonp(text: str) -> dict:
+    """解析 mtop 的 JSONP 响应体。
+
+    正常为 ``mtopjsonpNN({...})``；剥离外层回调后按 JSON 解析。若本身即为
+    纯 JSON（``{...}``）则直接解析。解析失败抛异常，由调用方处理。
+    """
+    s = (text or "").strip()
+    if not s:
+        return {}
+    if not s.startswith("{"):
+        i, j = s.find("("), s.rfind(")")
+        if i != -1 and j > i:
+            s = s[i + 1:j]
+    return json.loads(s)
+
+
 def _extract_verify_url(text: str, parsed=None) -> str:
     if isinstance(parsed, dict):
         data = parsed.get("data")
@@ -640,6 +656,64 @@ class QnSession:
             return False, "mtop返回非成功"
         except Exception:
             return resp.status_code == 200, "" if resp.status_code == 200 else f"HTTP {resp.status_code}"
+
+    # ---------- 经营诊断明细（mtop，翻页采集）----------
+    def fetch_diagnosis_detail(self, api: str, kpi_type: str,
+                               start_date: str, end_date: str,
+                               page_no: int = 1, page_size: int = 10) -> dict:
+        """采集一页经营诊断明细（首次品退 / 未及时揽收）并返回解析后的 JSON。
+
+        接口：GET https://h5api.m.taobao.com/h5/<api>/1.0/
+        签名：sign = md5(token&t&appKey&data)，其中 token 取自 Cookie 的
+        ``_m_h5_tk`` 前半段，data 为 ``{"componentId":..,"params":"<json串>"}``
+        序列化后的字符串（与实际发送的 data 查询参数完全一致）。
+        JSONP 外层在返回后再剥离解析。风控/登录失效由 guarded 统一处理。
+
+        参数 start_date/end_date 为 ``YYYYMMDD``。
+        """
+        url = f"https://h5api.m.taobao.com/h5/{api}/1.0/"
+        headers = {
+            "User-Agent": config.TB_API_HEADERS["user-agent"],
+            "Accept": "application/json",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Origin": "https://qn.taobao.com",
+            "Referer": "https://qn.taobao.com/",
+            "Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        inner = json.dumps({
+            "startDate": str(start_date),
+            "endDate": str(end_date),
+            "data_type": "2",
+            "date_type": "30d",
+            "kpi_type": str(kpi_type),
+            "pageNo": int(page_no),
+            "pageSize": int(page_size),
+            "version": "v3",
+        }, ensure_ascii=False, separators=(",", ":"))
+        data_content = json.dumps({
+            "componentId": "tmallDiagnosisDetail",
+            "params": inner,
+        }, ensure_ascii=False, separators=(",", ":"))
+
+        def _send(sess):
+            token = self._extract_token(sess.cookies)
+            t_ms = str(int(time.time() * 1000))
+            sign = hashlib.md5(
+                f"{token}&{t_ms}&{config.APP_KEY}&{data_content}".encode("utf-8")
+            ).hexdigest()
+            params = {
+                "jsv": "2.6.1", "appKey": config.APP_KEY, "t": t_ms,
+                "sign": sign, "api": api, "v": "1.0",
+                "dataType": "originaljsonp", "type": "originaljsonp",
+                "callback": "mtopjsonp1", "data": data_content,
+            }
+            return sess.get(url, params=params, headers=headers, timeout=30)
+
+        resp = self.guarded(
+            _send, purpose=f"采集诊断明细({kpi_type})", expect_json=True,
+            verify_url=config.DEFAULT_VERIFY_URL)
+        return _parse_jsonp(_resp_text(resp))
 
     @staticmethod
     def _extract_token(jar) -> str:

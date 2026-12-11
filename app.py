@@ -9,6 +9,7 @@ from queue import Empty
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
 
 import address_update, address_verify, browser, config, store, update_records
+import diagnosis, diagnosis_collect
 from common import LOG_QUEUE, NOTIFY_QUEUE, STOP_EVENT
 from common import TaskStoppedException, log, notify
 from common import reset_stop, request_stop, set_scope, stop_event
@@ -295,14 +296,22 @@ class App:
         self.tab_login = ttk.Frame(self.notebook)
         self.tab_update = ttk.Frame(self.notebook)
         self.tab_verify = ttk.Frame(self.notebook)
+        # 经营诊断明细：两个独立页签（新增模块，与既有三个页签隔离）
+        self._diag = {}
+        self.tab_fst_refund = ttk.Frame(self.notebook)
+        self.tab_pickup = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_login, text="登录管理")
         self.notebook.add(self.tab_update, text="地址更新")
         self.notebook.add(self.tab_verify, text="地址核对")
+        self.notebook.add(self.tab_fst_refund, text="首次品退明细")
+        self.notebook.add(self.tab_pickup, text="未及时揽收明细")
 
         self._build_login_tab()
         self._build_update_tab()
         self._build_verify_tab()
         self._build_records_panel()
+        self._build_diagnosis_tab(diagnosis.MODULE_FST_REFUND, self.tab_fst_refund)
+        self._build_diagnosis_tab(diagnosis.MODULE_PICKUP, self.tab_pickup)
         self._build_topbar()
 
         self.monitor = Monitor(on_change=self._safe_refresh)
@@ -325,6 +334,10 @@ class App:
         self.refresh_record_filters()
         self.query_update_records()
         self.query_verify()
+        self.refresh_diagnosis_filters(diagnosis.MODULE_FST_REFUND)
+        self.refresh_diagnosis_filters(diagnosis.MODULE_PICKUP)
+        self.query_diagnosis(diagnosis.MODULE_FST_REFUND)
+        self.query_diagnosis(diagnosis.MODULE_PICKUP)
         self.consume_log()
         self._startup_login_flow()
         self._status_ticker()
@@ -1110,12 +1123,15 @@ class App:
         self.vf_review.set("全部")
         self.vf_review.grid(row=0, column=5, pady=4, sticky=tk.EW)
 
-        # 第二行：核对时间
+        # 第二行：核对时间 / 订单号
         _lab("核对时间", 1, 0)
         self.vf_time = ttk.Combobox(filt, state="readonly",
                                     values=["全部", "今日", "昨日", "7天", "30天"])
         self.vf_time.set("全部")
         self.vf_time.grid(row=1, column=1, padx=(0, 24), pady=4, sticky=tk.EW)
+        _lab("订单号", 1, 2)
+        self.vf_tid = ttk.Entry(filt)
+        self.vf_tid.grid(row=1, column=3, padx=(0, 24), pady=4, sticky=tk.EW)
 
         # 第三行：左侧批量审核按钮，右侧查询按钮
         btn_row = ttk.Frame(filt)
@@ -1385,7 +1401,8 @@ class App:
         shop = self.vf_shop.get()
         shop = "" if shop in ("", "全部") else shop
         return dict(shop=shop, result=result,
-                    review_status=review, time_range=time_range)
+                    review_status=review, time_range=time_range,
+                    tid_keyword=self.vf_tid.get().strip())
 
     def query_verify(self):
         """按当前过滤条件查询当前页，按核对时间逆序。"""
@@ -2211,6 +2228,484 @@ class App:
         log(f"[+] 批量审核驳回 {n} 条")
         self.query_update_records()
 
+    # ==================== 经营诊断明细（首次品退 / 未及时揽收） ====================
+    DIAG_DATE_OPTIONS = ["全部", "今日", "昨日", "近7天", "近30天"]
+
+    def _diag_display_cols(self, module: str) -> list:
+        """表格展示列顺序：店铺名称 -> 模块数据列 -> 实时日期 -> 处理状态 -> 备注。"""
+        return (["店铺名称"] + diagnosis.column_headers(module)
+                + ["实时日期", "处理状态", "备注"])
+
+    def _build_diagnosis_tab(self, module: str, f):
+        st = {
+            "module": module, "scope": f"diagnosis_{module}",
+            "running": False, "checked": set(),
+            "page": 1, "total": 0,
+        }
+        self._diag[module] = st
+
+        # ---------- 采集配置 ----------
+        ctrl = ttk.LabelFrame(f, text="采集配置", padding=(14, 10))
+        ctrl.pack(fill=tk.X, padx=14, pady=(8, 6))
+
+        ttk.Label(ctrl, text="雀手账号").grid(row=0, column=0, sticky=tk.E, padx=(4, 6), pady=4)
+        st["qz"] = MultiSelect(ctrl, width=22, placeholder="请选择已登录账号（可多选）",
+                               on_change=lambda: self._diag_refresh_shops(module))
+        st["qz"].widget().grid(row=0, column=1, sticky=tk.W, padx=(0, 18))
+        ttk.Label(ctrl, text="店铺").grid(row=0, column=2, sticky=tk.E, padx=(4, 6), pady=4)
+        st["shop"] = MultiSelect(ctrl, width=28, placeholder="请选择店铺（可多选/全选）")
+        st["shop"].widget().grid(row=0, column=3, sticky=tk.W)
+
+        # 操作按钮（第二行，去除开始/结束日期，采集范围内部默认最近 30 天）
+        btn_row = ttk.Frame(ctrl)
+        btn_row.grid(row=1, column=0, columnspan=4, sticky=tk.W, padx=4, pady=4)
+        st["start_btn"] = ttk.Button(btn_row, text="▶  开始采集", style="Accent.TButton",
+                                     command=lambda: self._diag_start(module))
+        st["start_btn"].pack(side=tk.LEFT, padx=(0, 8))
+        st["stop_btn"] = ttk.Button(btn_row, text="■  停止采集", style="Danger.TButton",
+                                    state=tk.DISABLED,
+                                    command=lambda: self._diag_stop(module))
+        st["stop_btn"].pack(side=tk.LEFT)
+
+        st["status"] = tk.Label(ctrl, text="", fg=COLOR_MUTED, anchor=tk.W,
+                                justify=tk.LEFT, bg=COLOR_BG)
+        st["status"].grid(row=2, column=0, columnspan=4, padx=6, pady=(0, 4), sticky=tk.W)
+
+        ttk.Label(f, text="说明：采集接口每完成一次调用自动等待 30 秒以避免风控；"
+                          "当天重复采集会先清除当天旧数据再重新爬取；处理状态/备注按订单号继承。",
+                  style="Muted.TLabel").pack(anchor=tk.W, padx=18, pady=(0, 4))
+
+        # ---------- 查询过滤 ----------
+        title = diagnosis.module_title(module)
+        filt = ttk.LabelFrame(f, text=f"{title} · 查询过滤", padding=(14, 10))
+        filt.pack(fill=tk.X, padx=14, pady=(2, 6))
+        for col in (1, 3, 5):
+            filt.columnconfigure(col, weight=1, uniform=f"dg_{module}")
+
+        def _lab(text, row, col):
+            ttk.Label(filt, text=text, width=8, anchor=tk.E).grid(
+                row=row, column=col, padx=(4, 8), pady=4, sticky=tk.E)
+
+        _lab("店铺名称", 0, 0)
+        st["f_shop"] = ttk.Combobox(filt, state="readonly")
+        st["f_shop"].set("全部")
+        st["f_shop"].grid(row=0, column=1, padx=(0, 24), pady=4, sticky=tk.EW)
+        _lab("订单编号", 0, 2)
+        st["f_tid"] = ttk.Entry(filt)
+        st["f_tid"].grid(row=0, column=3, padx=(0, 24), pady=4, sticky=tk.EW)
+        _lab("爬取日期", 0, 4)
+        st["f_date"] = ttk.Combobox(filt, state="readonly", values=self.DIAG_DATE_OPTIONS)
+        st["f_date"].set("全部")
+        st["f_date"].grid(row=0, column=5, pady=4, sticky=tk.EW)
+
+        _lab("处理状态", 1, 0)
+        st["f_status"] = ttk.Combobox(
+            filt, state="readonly",
+            values=["全部"] + list(diagnosis.PROCESS_STATUSES))
+        st["f_status"].set("全部")
+        st["f_status"].grid(row=1, column=1, padx=(0, 24), pady=4, sticky=tk.EW)
+
+        btn_row = ttk.Frame(filt)
+        btn_row.grid(row=2, column=0, columnspan=6, pady=(8, 0), sticky=tk.EW)
+        ttk.Button(btn_row, text="批量设为可处理", style="Accent.TButton",
+                   command=lambda: self._diag_batch_status(
+                       module, diagnosis.STATUS_PROCESSABLE)).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="批量设为不可处理", style="Danger.TButton",
+                   command=lambda: self._diag_batch_status(
+                       module, diagnosis.STATUS_UNPROCESSABLE)).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Button(btn_row, text="查 询", style="Query.TButton",
+                   command=lambda: self._diag_reset_query(module)).pack(side=tk.RIGHT)
+
+        # ---------- 分页条 ----------
+        pager = ttk.Frame(f)
+        pager.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(2, 10))
+        st["page_size"] = self.DEFAULT_PAGE_SIZE
+        st["page_size_var"] = tk.StringVar(value=f"{self.DEFAULT_PAGE_SIZE}条/页")
+        _ps = ttk.Combobox(
+            pager, state="readonly", width=9,
+            values=[f"{n}条/页" for n in self.PAGE_SIZE_OPTIONS],
+            textvariable=st["page_size_var"])
+        _ps.pack(side=tk.LEFT, padx=(0, 6))
+        _ps.bind("<<ComboboxSelected>>", lambda e: self._diag_page_size(module))
+        st["page_info"] = ttk.Label(pager, text="共 0 条 · 已勾选 0 条",
+                                    style="Muted.TLabel")
+        st["page_info"].pack(side=tk.RIGHT, padx=(10, 2))
+        pbox = ttk.Frame(pager)
+        pbox.pack(side=tk.RIGHT)
+        for text, cmd, w in (("首页", lambda: self._diag_goto(module, 1), 6),
+                             ("上一页", lambda: self._diag_goto(module, st["page"] - 1), 7)):
+            ttk.Button(pbox, text=text, command=cmd, width=w,
+                       style="Ghost.TButton").pack(side=tk.LEFT, padx=(0, 4))
+        st["page_no"] = ttk.Label(pbox, text="第 1/1 页", style="Muted.TLabel")
+        st["page_no"].pack(side=tk.LEFT, padx=4)
+        for text, cmd, w in (("下一页", lambda: self._diag_goto(module, st["page"] + 1), 7),
+                             ("末页", lambda: self._diag_goto(module, 10 ** 9), 6)):
+            ttk.Button(pbox, text=text, command=cmd, width=w,
+                       style="Ghost.TButton").pack(side=tk.LEFT, padx=(4, 0))
+
+        # ---------- 表格（列较多：固定列宽 + 横向滚动） ----------
+        cols = self._diag_display_cols(module)
+        # 关键：Treeview 的列宽之和（请求宽度）远大于窗口，若向上传播会把整个
+        # Notebook/根窗口撑出可视区（表现为白屏/看不了）。这里用固定高度的容器
+        # 承载表格并关闭尺寸传播，让表格尺寸由窗口决定、内部横向滚动。
+        tree_wrap = ttk.Frame(f, height=320)
+        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 2))
+        tree_wrap.grid_propagate(False)
+        tree_wrap.pack_propagate(False)
+        tree = ttk.Treeview(tree_wrap, columns=cols, show="tree headings",
+                            height=10, selectmode="none")
+        st["tree"] = tree
+        st["chk_off"] = _make_check_img(None)
+        st["chk_on"] = _make_check_img("#dbeafe")
+
+        def toggle_all():
+            if (len(self._diag_checked(module)) >= len(tree.get_children())
+                    and tree.get_children()):
+                self._diag_check_none(module)
+            else:
+                self._diag_check_all(module)
+
+        tree.heading("#0", image=st["chk_off"], text="", command=toggle_all)
+        tree.column("#0", width=44, minwidth=44, stretch=False, anchor=tk.CENTER)
+        for c in cols:
+            if c == "商品":
+                w = 240
+            elif c == "商品SKU":
+                w = 220
+            elif c in ("实时日期", "处理状态"):
+                w = 120
+            else:
+                w = 150
+            tree.heading(c, text=c, anchor=tk.CENTER)
+            tree.column(c, width=w, minwidth=80, stretch=False,
+                        anchor=(tk.CENTER if c in ("处理状态", "实时日期") else tk.W))
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+        tree.tag_configure("even", background=COLOR_PANEL)
+        tree.tag_configure("odd", background="#f7fafc")
+        tree.bind("<ButtonRelease-1>", lambda e: self._diag_row_click(module, e))
+        tree.bind("<Double-1>", lambda e: self._diag_double_click(module, e))
+        tree.bind("<Motion>", lambda e: self._show_cell_tip(
+            tree, f"_diag_tip_{module}", e, len(cols)))
+        tree.bind("<Leave>", lambda e: self._schedule_hide_tip(f"_diag_tip_{module}"))
+
+    def refresh_diagnosis_filters(self, module: str):
+        st = self._diag[module]
+        st["qz"].set_options(list(store.get_logged_in_qz_accounts().keys()))
+        self._diag_refresh_shops(module)
+        shop_values = ["全部"] + diagnosis.distinct_shops(module)
+        st["f_shop"]["values"] = shop_values
+        if st["f_shop"].get() not in shop_values:
+            st["f_shop"].set("全部")
+
+    def _diag_refresh_shops(self, module: str):
+        st = self._diag[module]
+        qzs = st["qz"].get()
+        data = store.load_store()
+        qn_accounts = store.get_qn_accounts()
+        shops = []
+        for q in qzs:
+            for name, item in (data.get("shops", {}).get(q, {}) or {}).items():
+                qn = (item.get("qn_account") or "").strip()
+                if qn and qn_accounts.get(qn, {}).get("login_ok") and name not in shops:
+                    shops.append(name)
+        st["shop"].set_options(shops)
+
+    def _diag_build_pairs(self, module: str) -> list:
+        st = self._diag[module]
+        qzs = st["qz"].get()
+        shop_sel = set(st["shop"].get())
+        data = store.load_store()
+        qn_accounts = store.get_qn_accounts()
+        pairs = []
+        for q in qzs:
+            for name, item in (data.get("shops", {}).get(q, {}) or {}).items():
+                if shop_sel and name not in shop_sel:
+                    continue
+                qn = (item.get("qn_account") or "").strip()
+                if qn and qn_accounts.get(qn, {}).get("login_ok"):
+                    pairs.append({"qz": q, "shop": name, "qn": qn,
+                                  "shop_id": str(item.get("shopId", "") or "")})
+        return pairs
+
+    def _diag_set_status(self, module: str, text: str, fg: str = COLOR_MUTED):
+        try:
+            self._diag[module]["status"].config(text=text, fg=fg)
+        except Exception:
+            pass
+
+    def _diag_start(self, module: str):
+        st = self._diag[module]
+        if st.get("running"):
+            return
+        reset_stop(st["scope"])
+        if not st["shop"].get():
+            messagebox.showinfo("提示", "请先在【店铺】中选择要采集的店铺（可全选）")
+            return
+        pairs = self._diag_build_pairs(module)
+        if not pairs:
+            messagebox.showinfo("提示", "没有可采集的「已配置千牛账号且已登录」的店铺")
+            return
+        # 不再提供开始/结束日期输入：每次只采集「前 1 天」（昨天）这一天。
+        # 注意：实测该接口 endDate=当天 会返回空组件（data 只有 componentId，
+        # 无 dataSource/list）；结束日期必须取「昨天或更早」才能返回明细数据。
+        y_ymd = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+        s_ymd = y_ymd
+        e_ymd = y_ymd
+
+        st["running"] = True
+        st["start_btn"].config(state=tk.DISABLED)
+        st["stop_btn"].config(state=tk.NORMAL)
+        self._diag_set_status(module, "正在采集…", COLOR_MUTED)
+
+        def on_progress(shop, page_no, cnt, written, total):
+            try:
+                self.root.after(0, lambda s=shop, p=page_no, w=written, t=total:
+                                self._diag_set_status(
+                                    module,
+                                    f"正在采集：{s} 第 {p} 页（{w}/{t}）…", COLOR_MUTED))
+            except Exception:
+                pass
+
+        def work():
+            set_scope(st["scope"])
+            end_text, end_fg = "采集完成", "#0a7a2f"
+            try:
+                result = diagnosis_collect.collect(
+                    pairs, module, s_ymd, e_ymd, st["scope"],
+                    page_size=10, on_progress=on_progress)
+                end_text = (f"✓ 采集完成：{len(pairs)} 个店铺，"
+                            f"写入 {result.get('written', 0)} 条")
+            except TaskStoppedException:
+                end_text, end_fg = "已停止", "#c00"
+                log(f"[采集] [*] {diagnosis.module_title(module)}采集已被用户停止")
+            except Exception as e:
+                import traceback
+                log(f"[采集] [!] {diagnosis.module_title(module)}采集异常: {e}")
+                log(traceback.format_exc())
+                end_text, end_fg = f"✗ 采集异常：{e}", "#c00"
+            finally:
+                try:
+                    self.root.after(0, lambda t=end_text, c=end_fg:
+                                    self._diag_finished(module, t, c))
+                except Exception:
+                    pass
+
+        self._bg(work, None)
+
+    def _diag_finished(self, module: str, text: str, fg: str):
+        st = self._diag[module]
+        st["running"] = False
+        st["start_btn"].config(state=tk.NORMAL)
+        st["stop_btn"].config(state=tk.DISABLED)
+        self._diag_set_status(module, text, fg)
+        self.refresh_diagnosis_filters(module)
+        self.query_diagnosis(module)
+
+    def _diag_stop(self, module: str):
+        st = self._diag[module]
+        request_stop(st["scope"])
+        st["stop_btn"].config(state=tk.DISABLED)
+        self._diag_set_status(module, "正在停止…（当前请求完成后退回）", "#c00")
+
+    @staticmethod
+    def _diag_date_range(text: str) -> tuple:
+        now = datetime.now()
+        if text == "今日":
+            return now.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d")
+        if text == "昨日":
+            y = now - timedelta(days=1)
+            return y.strftime("%Y-%m-%d"), y.strftime("%Y-%m-%d")
+        if text == "近7天":
+            return ((now - timedelta(days=6)).strftime("%Y-%m-%d"),
+                    now.strftime("%Y-%m-%d"))
+        if text == "近30天":
+            return ((now - timedelta(days=29)).strftime("%Y-%m-%d"),
+                    now.strftime("%Y-%m-%d"))
+        return "", ""
+
+    def _diag_filters(self, module: str) -> dict:
+        st = self._diag[module]
+        shop = st["f_shop"].get()
+        shop = "" if shop in ("", "全部") else shop
+        status = st["f_status"].get()
+        status = "" if status in ("", "全部") else status
+        ds, de = self._diag_date_range(st["f_date"].get())
+        return dict(shop=shop, order_tid=st["f_tid"].get().strip(),
+                    crawl_date_start=ds, crawl_date_end=de,
+                    process_status=status)
+
+    def _diag_reset_query(self, module: str):
+        self._diag[module]["page"] = 1
+        self.query_diagnosis(module)
+
+    def _diag_page_size(self, module: str, _event=None):
+        st = self._diag[module]
+        try:
+            st["page_size"] = int(str(st["page_size_var"].get())
+                                  .replace("条/页", "").strip())
+        except Exception:
+            st["page_size"] = self.DEFAULT_PAGE_SIZE
+        st["page"] = 1
+        self.query_diagnosis(module)
+
+    def _diag_goto(self, module: str, page: int):
+        import math
+        st = self._diag[module]
+        total_pages = max(1, math.ceil(st["total"] / st["page_size"]))
+        st["page"] = max(1, min(page, total_pages))
+        self.query_diagnosis(module)
+
+    def query_diagnosis(self, module: str):
+        import math
+        st = self._diag[module]
+        flt = self._diag_filters(module)
+        st["total"] = diagnosis.count_records(module, **flt)
+        total_pages = max(1, math.ceil(st["total"] / st["page_size"]))
+        st["page"] = max(1, min(st["page"], total_pages))
+        rows = diagnosis.query_records(
+            module, limit=st["page_size"],
+            offset=(st["page"] - 1) * st["page_size"], **flt)
+
+        tree = st["tree"]
+        for i in tree.get_children():
+            tree.delete(i)
+        page_ids = {str(r["id"]) for r in rows}
+        st["checked"] &= page_ids
+        cols = diagnosis.column_headers(module)
+        for idx, r in enumerate(rows):
+            iid = str(r["id"])
+            payload = r.get("payload") or {}
+            data_vals = []
+            for h in cols:
+                v = payload.get(h)
+                data_vals.append("-" if v in (None, "") else v)
+            values = ([r["shop_name"] or ""] + data_vals
+                      + [r["crawl_date"] or "",
+                         r["process_status"] or diagnosis.STATUS_PROCESSABLE,
+                         r["note"] or ""])
+            tree.insert("", tk.END, iid=iid,
+                        image=(st["chk_on"] if iid in st["checked"]
+                               else st["chk_off"]),
+                        values=tuple(values),
+                        tags=("odd" if idx % 2 else "even",))
+        checked_n = len(self._diag_checked(module))
+        st["page_no"].config(text=f"第 {st['page']}/{total_pages} 页")
+        st["page_info"].config(
+            text=f"共 {st['total']} 条 · 每页 {st['page_size']} 条 · "
+                 f"已勾选 {checked_n} 条")
+        self._diag_sync_heading(module)
+
+    def _diag_checked(self, module: str) -> list:
+        st = self._diag[module]
+        return [int(i) for i in st["checked"] if st["tree"].exists(i)]
+
+    def _diag_check_all(self, module: str):
+        st = self._diag[module]
+        for iid in st["tree"].get_children():
+            st["checked"].add(iid)
+            st["tree"].item(iid, image=st["chk_on"])
+        self._diag_update_count(module)
+
+    def _diag_check_none(self, module: str):
+        st = self._diag[module]
+        st["checked"].clear()
+        for iid in st["tree"].get_children():
+            st["tree"].item(iid, image=st["chk_off"])
+        self._diag_update_count(module)
+
+    def _diag_update_count(self, module: str):
+        st = self._diag[module]
+        st["page_info"].config(
+            text=st["page_info"].cget("text").rsplit(" · 已勾选", 1)[0]
+            + f" · 已勾选 {len(self._diag_checked(module))} 条")
+        self._diag_sync_heading(module)
+
+    def _diag_sync_heading(self, module: str):
+        st = self._diag[module]
+        children = st["tree"].get_children()
+        all_checked = bool(children) and len(self._diag_checked(module)) >= len(children)
+        st["tree"].heading("#0", image=(st["chk_on"] if all_checked else st["chk_off"]),
+                           text="")
+
+    def _diag_row_click(self, module: str, event):
+        st = self._diag[module]
+        tree = st["tree"]
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        col = tree.identify_column(event.x)
+        if col == "#0":
+            if iid in st["checked"]:
+                st["checked"].discard(iid)
+                tree.item(iid, image=st["chk_off"])
+            else:
+                st["checked"].add(iid)
+                tree.item(iid, image=st["chk_on"])
+            self._diag_update_count(module)
+            return
+        if tree.identify("region", event.x, event.y) != "cell":
+            return
+        cols = tree["columns"]
+        idx = int(col[1:]) - 1
+        if 0 <= idx < len(cols) and cols[idx] == "处理状态":
+            self._schedule_hide_tip(f"_diag_tip_{module}")
+            new = diagnosis.toggle_status(module, int(iid))
+            if new:
+                tree.set(iid, "处理状态", new)
+                log(f"[+] 记录 {iid} 处理状态切换为「{new}」")
+
+    def _diag_double_click(self, module: str, event):
+        st = self._diag[module]
+        tree = st["tree"]
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        col = tree.identify_column(event.x)
+        if col == "#0":
+            return
+        cols = tree["columns"]
+        idx = int(col[1:]) - 1
+        if not (0 <= idx < len(cols)):
+            return
+        header = cols[idx]
+        if header == "处理状态":
+            new = diagnosis.toggle_status(module, int(iid))
+            if new:
+                tree.set(iid, "处理状态", new)
+            return
+        if header == "备注":
+            rec = diagnosis.get_record(module, int(iid)) or {}
+            note = simpledialog.askstring(
+                "编辑备注",
+                f"订单 {rec.get('order_tid', '')} 的备注：",
+                initialvalue=rec.get("note", "") or "", parent=self.root)
+            if note is None:
+                return
+            diagnosis.set_note(module, int(iid), note.strip())
+            tree.set(iid, "备注", note.strip())
+            log(f"[+] 记录 {iid} 备注已更新")
+
+    def _diag_batch_status(self, module: str, status: str):
+        ids = self._diag_checked(module)
+        if not ids:
+            messagebox.showinfo("提示", "请先勾选要设置的记录（点表格勾选列，或点击表头方框全选）")
+            return
+        label = "可处理" if status == diagnosis.STATUS_PROCESSABLE else "不可处理"
+        if not messagebox.askyesno(
+                "批量设置处理状态",
+                f"确认将勾选的 {len(ids)} 条记录处理状态设为「{label}」？"):
+            return
+        n = diagnosis.set_status(module, ids, status)
+        log(f"[+] {diagnosis.module_title(module)}：{n} 条记录处理状态设为「{label}」")
+        self.query_diagnosis(module)
+
     # ==================== 通知消费（日志已改为按天写文件，界面不再展示） ====================
     def consume_log(self):
         self._flush_notifications()
@@ -2439,6 +2934,17 @@ class SettingsDialog:
 def main():
     root = tk.Tk()
     App(root)
+    # macOS 下从终端启动时窗口可能不在前台，导致键盘事件无法进入输入框。
+    # 将窗口短暂置顶并强制获取焦点，随后取消置顶，避免长期占用最前层。
+    try:
+        root.update_idletasks()
+        root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(200, lambda: root.attributes("-topmost", False))
+        root.focus_force()
+    except Exception:
+        pass
     root.mainloop()
 
 

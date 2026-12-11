@@ -195,7 +195,8 @@ def cleanup_results(days: int = config.RECORD_KEEP_DAYS):
 
 
 def _where(shop: str = "", result: str = "", review_status: str = "",
-           time_range: str = "", qz: str = "") -> tuple[str, list]:
+           time_range: str = "", qz: str = "",
+           tid_keyword: str = "") -> tuple[str, list]:
     sql = " FROM results WHERE 1=1"
     params: list = []
     if qz:
@@ -204,6 +205,9 @@ def _where(shop: str = "", result: str = "", review_status: str = "",
     if shop:
         sql += " AND shop LIKE ?"
         params.append(f"%{shop}%")
+    if tid_keyword:
+        sql += " AND tid LIKE ?"
+        params.append(f"%{tid_keyword}%")
     if result:
         sql += " AND result=?"
         params.append(result)
@@ -223,10 +227,10 @@ def _where(shop: str = "", result: str = "", review_status: str = "",
 
 
 def query_results(*, shop: str = "", result: str = "", review_status: str = "",
-                  time_range: str = "", qz: str = "",
+                  time_range: str = "", qz: str = "", tid_keyword: str = "",
                   limit: int = 50, offset: int = 0) -> list:
     """多条件查询，按核对时间逆序分页返回 dict 列表（含记录 id）。"""
-    where, params = _where(shop, result, review_status, time_range, qz)
+    where, params = _where(shop, result, review_status, time_range, qz, tid_keyword)
     sql = ("SELECT id,qz,shop,tid,refund_id,merchant_addr,upstream_addr,"
            "result,memo,noted,review_status,review_time,review_note,ts"
            + where + " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?")
@@ -248,8 +252,8 @@ def query_results(*, shop: str = "", result: str = "", review_status: str = "",
 
 
 def count_results(*, shop: str = "", result: str = "", review_status: str = "",
-                  time_range: str = "", qz: str = "") -> int:
-    where, params = _where(shop, result, review_status, time_range, qz)
+                  time_range: str = "", qz: str = "", tid_keyword: str = "") -> int:
+    where, params = _where(shop, result, review_status, time_range, qz, tid_keyword)
     conn = _db()
     try:
         row = conn.execute("SELECT COUNT(*) AS n" + where, params).fetchone()
