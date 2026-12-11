@@ -3,12 +3,12 @@
 set -e
 cd "$(dirname "$0")/.."   # 回到仓库根目录
 
-ARTIFACT_ID=16489126979
-SIZE=54924144
-N=12
+ARTIFACT_ID="${ARTIFACT_ID:-16489126979}"
+SIZE="${SIZE:-54924144}"
+N="${N:-12}"
 CH=$(( (SIZE + N - 1) / N ))
-EXPECT_SHA256="d4b24b309ede26446edf34103a198815339ce28b7f84dd9f574f963f19195cb9"
-PROXY="http://127.0.0.1:7897"
+EXPECT_SHA256="${EXPECT_SHA256:-d4b24b309ede26446edf34103a198815339ce28b7f84dd9f574f963f19195cb9}"
+PROXY="${PROXY:-http://127.0.0.1:7897}"
 
 rm -rf dist/chunks dist/niu_app-windows-exe.zip
 mkdir -p dist/chunks
