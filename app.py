@@ -11,6 +11,7 @@ from tkinter import messagebox, scrolledtext, simpledialog, ttk
 import address_update, address_verify, browser, config, store, update_records
 from common import LOG_QUEUE, NOTIFY_QUEUE, STOP_EVENT
 from common import TaskStoppedException, log, notify
+from common import reset_stop, request_stop, set_scope, stop_event
 from monitor import Monitor
 from qn_client import QnSession
 from qz_client import QzClient
@@ -939,7 +940,7 @@ class App:
         # 防重入：上一轮 worker 尚未退出时不允许重复启动
         if getattr(self, "_update_running", False):
             return
-        STOP_EVENT.clear()
+        reset_stop("update")
         if not self.up_shop.get():
             messagebox.showinfo("提示", "请先在【店铺】中选择要处理的店铺（只处理选中的店铺）")
             return
@@ -959,12 +960,14 @@ class App:
         self._set_update_status("正在更新…", COLOR_MUTED)
 
         def work():
+            set_scope("update")
+            upd_ev = stop_event("update")
             s_start = f"{start} 00:00"
             s_end = f"{end} 23:59"
             round_no = 0
             end_text, end_fg = "已停止", COLOR_MUTED
             try:
-                while not STOP_EVENT.is_set():
+                while not (upd_ev.is_set() or STOP_EVENT.is_set()):
                     round_no += 1
                     log(f"\n[更新] [*] 开始地址更新（第 {round_no} 轮）：{start} ~ {end}，"
                         f"共 {len(pairs)} 个店铺")
@@ -984,7 +987,7 @@ class App:
                         log(traceback.format_exc())
                         end_text, end_fg = f"✗ 更新异常：{e}", "#c00"
                         break
-                    if STOP_EVENT.is_set():
+                    if upd_ev.is_set() or STOP_EVENT.is_set():
                         end_text, end_fg = "已停止", "#c00"
                         break
                     self.root.after(0, lambda n=round_no, s=total_s, f=total_f:
@@ -995,7 +998,7 @@ class App:
                         f"{interval} 分钟后再次执行...")
                     # 分钟级等待，期间每秒检查停止信号
                     for _ in range(interval * 60):
-                        if STOP_EVENT.wait(1):
+                        if upd_ev.wait(1) or STOP_EVENT.is_set():
                             end_text, end_fg = "已停止", "#c00"
                             break
             finally:
@@ -1018,7 +1021,7 @@ class App:
         log("[*] 地址更新任务已停止")
 
     def stop_update(self):
-        STOP_EVENT.set()
+        request_stop("update")
         # 先只置停止信号并禁用“停止”按钮；开始按钮保持禁用，待 worker 真正退出后
         # 由 _update_finished 统一恢复，避免上一轮还在收尾时被重复启动。
         self.up_stop_btn.config(state=tk.DISABLED)
@@ -1246,7 +1249,7 @@ class App:
         # 防重入：上一轮核对 worker 尚未退出时不允许重复启动（与 start_update 同范式）
         if getattr(self, "_verify_running", False):
             return
-        STOP_EVENT.clear()
+        reset_stop("verify")
         pairs = self._build_verify_pairs()
         if not pairs:
             messagebox.showinfo("提示", "没有可核对的店铺")
@@ -1279,9 +1282,11 @@ class App:
         self._verify_running = True
 
         def work():
+            set_scope("verify")
+            ver_ev = stop_event("verify")
             err_title = err_msg = None
             stopped = False
-            while not STOP_EVENT.is_set():
+            while not (ver_ev.is_set() or STOP_EVENT.is_set()):
                 self.root.after(0, lambda: self.ve_status.config(
                     text="正在核对…", fg="#666"))
                 log(f"\n[核对] [*] 开始地址核对：{start} ~ {end}，共 {len(pairs)} 个店铺")
@@ -1301,7 +1306,7 @@ class App:
                     import traceback
                     log(traceback.format_exc())
                     break
-                if STOP_EVENT.is_set():
+                if ver_ev.is_set() or STOP_EVENT.is_set():
                     stopped = True
                     break
                 log(f"[核对] [*] 本轮核对结束，{interval} 分钟后再次执行...")
@@ -1310,9 +1315,9 @@ class App:
                     text=f"✓ 本轮核对完成（{iv} 分钟后再次执行）", fg="#0a7a2f"))
                 # 分钟级等待，期间每秒检查停止信号
                 for _ in range(interval * 60):
-                    if STOP_EVENT.wait(1):
+                    if ver_ev.wait(1) or STOP_EVENT.is_set():
                         break
-                if STOP_EVENT.is_set():
+                if ver_ev.is_set() or STOP_EVENT.is_set():
                     stopped = True
 
             def done():
@@ -1345,7 +1350,7 @@ class App:
         log("[*] 地址核对任务已结束")
 
     def stop_verify(self):
-        STOP_EVENT.set()
+        request_stop("verify")
         self.ve_stop_btn.config(state=tk.DISABLED)
 
     # ---- 核对记录：分页 / 勾选 / 审核 / 双击编辑 ----

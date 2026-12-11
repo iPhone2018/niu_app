@@ -21,8 +21,59 @@ LOG_QUEUE: "Queue[str]" = Queue(maxsize=5000)
 # 线程安全的用户提示队列：worker 线程写（弹窗不能跨线程），UI 线程统一弹窗
 NOTIFY_QUEUE: "Queue[tuple]" = Queue()
 
-# 全局停止信号
-STOP_EVENT = threading.Event()
+# 停止信号：按任务域隔离，避免「地址更新」和「地址核对」共用同一个事件而互相误停。
+# 约定：
+#   - ""        全局域：仅在程序退出（on_close）时置位，所有任务都应响应它；
+#   - "update"  地址更新域：只由「地址更新」的开始/停止按钮控制；
+#   - "verify"  地址核对域：只由「地址核对」的开始/停止按钮控制。
+# 底层 check_stop()/safe_sleep() 通过「线程本地 scope」定位当前线程所属模块，
+# 因此 address_update / address_verify / qn_client / browser 等既有调用点无需改签名。
+_STOP_EVENTS = {"": threading.Event()}
+_STOP_EVENTS_LOCK = threading.Lock()
+_SCOPE_LOCAL = threading.local()
+
+# 兼容旧代码：全局退出信号（等于 "" 域事件），仅 on_close 置位。
+STOP_EVENT = _STOP_EVENTS[""]
+
+
+def _get_event(scope: str) -> threading.Event:
+    key = str(scope or "")
+    with _STOP_EVENTS_LOCK:
+        ev = _STOP_EVENTS.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _STOP_EVENTS[key] = ev
+        return ev
+
+
+def set_scope(scope: str):
+    """把当前线程绑定到某个任务域（update / verify / ""）。须在 worker 线程内调用。"""
+    _SCOPE_LOCAL.scope = str(scope or "")
+
+
+def get_scope() -> str:
+    return getattr(_SCOPE_LOCAL, "scope", "")
+
+
+def stop_event(scope: str | None = None) -> threading.Event:
+    """取停止事件；scope 为 None 时使用当前线程绑定的域。"""
+    return _get_event(get_scope() if scope is None else scope)
+
+
+def reset_stop(scope: str | None = None):
+    """清除停止信号（开始任务时调用，只影响指定/当前域）。"""
+    stop_event(scope).clear()
+
+
+def request_stop(scope: str | None = None):
+    """置位停止信号（停止按钮调用，只影响指定/当前域）。"""
+    stop_event(scope).set()
+
+
+def is_stopped(scope: str | None = None) -> bool:
+    """当前域或全局退出信号是否已置位。"""
+    ev = stop_event(scope)
+    return ev.is_set() or STOP_EVENT.is_set()
 
 # 全局浏览器操作锁：同一时刻只允许一个千牛浏览器窗口（串行化，避免多滑块冲突）
 BROWSER_LOCK = threading.Lock()
@@ -86,7 +137,7 @@ def qn_login_wait(qn: str, timeout: float | None = None) -> bool:
             return True
         if ev.wait(timeout=1.0):
             return True
-        if STOP_EVENT.is_set():
+        if is_stopped():
             raise TaskStoppedException()
         if remain is not None:
             remain -= 1.0
@@ -157,8 +208,13 @@ def log(msg: str):
     print(line, flush=True)
 
 
-def check_stop():
-    if STOP_EVENT.is_set():
+def check_stop(scope: str | None = None):
+    """检查停止信号：当前线程所属域或全局退出信号置位则抛异常。
+
+    scope 为 None 时使用线程本地域，保证 address_update / address_verify /
+    底层浏览器等既有 check_stop() 调用点按各自模块隔离，互不误停。
+    """
+    if is_stopped(scope):
         raise TaskStoppedException()
 
 
@@ -170,10 +226,22 @@ def notify(title: str, text: str):
         pass
 
 
-def safe_sleep(seconds: float):
-    """可被停止信号立即打断的睡眠。"""
-    if STOP_EVENT.wait(timeout=seconds):
-        raise TaskStoppedException()
+def safe_sleep(seconds: float, scope: str | None = None):
+    """可被停止信号立即打断的睡眠（响应当前域与全局退出信号）。"""
+    ev = stop_event(scope)
+    if ev is STOP_EVENT:
+        if ev.wait(timeout=seconds):
+            raise TaskStoppedException()
+        time.sleep(0.05)
+        return
+    end = time.time() + seconds
+    while True:
+        if ev.is_set() or STOP_EVENT.is_set():
+            raise TaskStoppedException()
+        remain = end - time.time()
+        if remain <= 0:
+            break
+        ev.wait(timeout=min(remain, 0.2))
     time.sleep(0.05)
 
 
