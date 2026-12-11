@@ -870,6 +870,18 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                             slider_solved += 1
                             no_slider_tip = False
                             safe_sleep(2)
+                            # 关键修复：千牛登录页的滑块是“点击登录后弹出的前置人机验证”，
+                            # 滑块通过只代表验证完成，登录表单并不会自动提交；若此时页面
+                            # 仍停留在登录框，必须再点一次登录按钮，否则会永远停在登录页
+                            # （表现为“滑块已通过但没有登录”）。若滑块是登录后的风控验证
+                            # （页面已不在登录框），则不重复点击，保持原逻辑。
+                            if password and is_still_on_login_page(page):
+                                try:
+                                    _login_frame_op(page, "滑块通过后再次点击登录",
+                                                    lambda f: f.click(".fm-submit.password-login"))
+                                    log("[+] 滑块已通过，已重新点击登录按钮提交表单")
+                                except Exception as e:
+                                    log(f"    [!] 滑块通过后点击登录异常（可能已提交）: {e}")
                             continue
                         if status in ("failed", "error"):
                             slider_attempt += 1
