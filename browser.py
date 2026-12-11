@@ -677,7 +677,8 @@ def last_outcome() -> str:
 def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                    purpose: str = "登录", wait_timeout: int = 0,
                    seed_cookies: list | None = None, start_url: str = "",
-                   require_business_page: bool = False) -> list:
+                   require_business_page: bool = False,
+                   seed_provider=None) -> list:
     """打开该千牛账号的浏览器，按需登录/验证，成功后导出 cookie 并自动关闭。
 
     - seed_cookies：先注入无痕上下文的 Cookie。用于「Cookie 未过期、仅需完成
@@ -695,6 +696,14 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
     _set_outcome("")
     try:
         check_stop()
+        # 排队等待浏览器锁期间，Cookie 快照可能已被上一轮登录刷新。因此拿到锁后
+        # 再读取一次最新快照，避免用「排队前读到的旧/空快照」开窗，导致明明刚
+        # 登录成功却又退化成账号密码登录。
+        if seed_provider is not None:
+            try:
+                seed_cookies = seed_provider() or []
+            except Exception as e:
+                log(f"[!] 读取最新 Cookie 快照失败，沿用传入快照: {e}")
         # 每次登录都用一次性空 Profile（真无痕、不留历史数据），端口每轮重新分配
         port = find_free_port(*config.DEBUG_PORT_RANGE)
         profile_dir = _make_session_profile(qn)
@@ -1055,7 +1064,8 @@ def _persist_and_close(qn: str, port: int, cookies: list):
 
 def verify_account(qn: str, password: str = "", user_chrome_path: str = "",
                    wait_timeout: int = 0, seed_cookies: list | None = None,
-                   start_url: str = "", require_business_page: bool = False) -> bool:
+                   start_url: str = "", require_business_page: bool = False,
+                   seed_provider=None) -> bool:
     """临时打开无痕浏览器完成登录/风控验证，成功后导出 Cookie 并自动关闭。
 
     seed_cookies：该账号当前有效的 Cookie 快照。传入时浏览器直接以已登录态打开，
@@ -1068,5 +1078,6 @@ def verify_account(qn: str, password: str = "", user_chrome_path: str = "",
     cookies = open_and_login(qn, password, user_chrome_path,
                              purpose="登录失效/风控验证", wait_timeout=wait_timeout,
                              seed_cookies=seed_cookies, start_url=start_url,
-                             require_business_page=require_business_page)
+                             require_business_page=require_business_page,
+                             seed_provider=seed_provider)
     return bool(cookies)

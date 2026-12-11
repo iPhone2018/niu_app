@@ -209,13 +209,20 @@ class Monitor(threading.Thread):
             snapshot = (store.get_qn_accounts().get(qn, {}) or {}).get("cookies", []) or []
             jar = getattr(session, "cookies", None) if session is not None else None
             seed = _merge_cookies(snapshot, jar)
+
+            def _latest_seed():
+                # 拿到浏览器锁后再取最新快照：排队期间其它登录任务可能已回写新 Cookie
+                return _merge_cookies(
+                    (store.get_qn_accounts().get(qn, {}) or {}).get("cookies", []) or [],
+                    jar)
             # 起始页用「已卖出的宝贝」订单列表页（与业务触发风控的接口页一致），
             # 直开该页会重新发起订单接口、稳定复现滑块/短信；若用工作台首页，首页
             # 不发起订单接口，只会「打开即已登录」直接导出旧 Cookie，滑块不触发、
             # 风控不解除，下一轮探活又失败，表现为按周期反复弹窗。
             ok = browser.verify_account(qn, pwd, chrome, wait_timeout=300,
                                         seed_cookies=seed,
-                                        start_url=config.DEFAULT_VERIFY_URL)
+                                        start_url=config.DEFAULT_VERIFY_URL,
+                                        seed_provider=_latest_seed)
         except TaskStoppedException:
             log(f"[监测] 千牛 {qn} 自动重登被停止信号中断，本轮跳过")
             return

@@ -582,40 +582,51 @@ class App:
             self._safe_refresh()
 
     def _startup_login_one_qn(self, qn: str, pwd: str, chrome: str):
-        acc = store.get_qn_accounts().get(qn) or {}
-        cookies = acc.get("cookies") or []
-        if cookies:
-            try:
-                sess = QnSession(qn)
-                alive = sess.probe(allow_verify=False)
-            except TaskStoppedException:
-                raise
-            except Exception as e:
-                log(f"[启动] 千牛 {qn} 探活异常: {e}")
-                alive = False
-            if alive:
+        from common import qn_login_begin, qn_login_end
+        # 同账号去重：启动登录与手动「登录/验证千牛」/监测重登可能同时决定为该账号
+        # 开浏览器，BROWSER_LOCK 只能串行，仍会前后开两次窗、重复走一遍账号密码登录。
+        # 后到者直接跳过，复用先到者刚刚保存的 Cookie。
+        if not qn_login_begin(qn):
+            log(f"[启动] 千牛 {qn} 已有登录/验证在途，跳过本次重复登录")
+            return
+        try:
+            acc = store.get_qn_accounts().get(qn) or {}
+            cookies = acc.get("cookies") or []
+            if cookies:
+                try:
+                    sess = QnSession(qn)
+                    alive = sess.probe(allow_verify=False)
+                except TaskStoppedException:
+                    raise
+                except Exception as e:
+                    log(f"[启动] 千牛 {qn} 探活异常: {e}")
+                    alive = False
+                if alive:
+                    store.set_qn_status(qn, True)
+                    log(f"[+] 千牛 {qn} Cookie 未过期，已登录")
+                    return
+                log(f"[*] 千牛 {qn} Cookie 已过期，临时打开浏览器登录...")
+                ok = self._open_browser_login_qn(qn, pwd, chrome, seed=cookies)
+            else:
+                log(f"[*] 千牛 {qn} 无 Cookie，临时打开浏览器登录...")
+                ok = self._open_browser_login_qn(qn, pwd, chrome, seed=None)
+            if ok:
                 store.set_qn_status(qn, True)
-                log(f"[+] 千牛 {qn} Cookie 未过期，已登录")
-                return
-            log(f"[*] 千牛 {qn} Cookie 已过期，临时打开浏览器登录...")
-            ok = self._open_browser_login_qn(qn, pwd, chrome, seed=cookies)
-        else:
-            log(f"[*] 千牛 {qn} 无 Cookie，临时打开浏览器登录...")
-            ok = self._open_browser_login_qn(qn, pwd, chrome, seed=None)
-        if ok:
-            store.set_qn_status(qn, True)
-            log(f"[+] 千牛 {qn} 启动登录完成，已登录")
-        else:
-            reason = "启动自动登录未成功（超时、账号密码错误或被风控拒绝）"
-            store.set_qn_status(qn, False, error=reason)
-            log(f"[!] 千牛 {qn} 启动登录未成功")
-            notify("登录失败", f"千牛  {qn}：{reason}")
+                log(f"[+] 千牛 {qn} 启动登录完成，已登录")
+            else:
+                reason = "启动自动登录未成功（超时、账号密码错误或被风控拒绝）"
+                store.set_qn_status(qn, False, error=reason)
+                log(f"[!] 千牛 {qn} 启动登录未成功")
+                notify("登录失败", f"千牛  {qn}：{reason}")
+        finally:
+            qn_login_end(qn)
 
     def _open_browser_login_qn(self, qn: str, pwd: str, chrome: str, seed):
         try:
             return bool(browser.verify_account(
                 qn, pwd, chrome, wait_timeout=0, seed_cookies=seed,
-                start_url=config.DEFAULT_VERIFY_URL))
+                start_url=config.DEFAULT_VERIFY_URL,
+                seed_provider=lambda: (store.get_qn_accounts().get(qn, {}) or {}).get("cookies", []) or []))
         except TaskStoppedException:
             raise
         except Exception as e:
@@ -774,6 +785,7 @@ class App:
         if isinstance(qn_list, str):
             qn_list = [qn_list]
         chrome = store.get_settings().get("chrome_path", "")
+        from common import qn_login_begin, qn_login_end
 
         def work():
             total = len(qn_list)
@@ -781,23 +793,36 @@ class App:
                 if STOP_EVENT.is_set():
                     log("[!] 已停止，剩余千牛账号不再登录")
                     return
-                acc = store.get_qn_accounts().get(qn, {}) or {}
-                pwd = acc.get("password", "")
-                # 只注入本账号自己的 Cookie 快照；浏览器是一次性空 Profile（无痕），
-                # 用完即删，因此账号之间不会串登录态。
-                seed = acc.get("cookies", []) or []
-                log(f"[*] ({idx}/{total}) {purpose}：{qn}")
-                # open_and_login 内部持有 BROWSER_LOCK，保证同一时刻只有一个浏览器；
-                # 结束时无论成功失败都会关闭浏览器并删除临时 Profile。
-                cookies = browser.open_and_login(qn, pwd, chrome, purpose=purpose,
-                                                 seed_cookies=seed)
-                if not cookies:
-                    # 成功时 open_and_login 内部已回写 Cookie(login_ok=True)；失败则标记
-                    reason = "登录/验证未成功（超时、账号密码错误或被风控拒绝）"
-                    store.set_qn_status(qn, False, error=reason)
-                    notify("登录失败", f"千牛  {qn}：{reason}")
-                else:
-                    log(f"[+] ({idx}/{total}) {qn} 登录完成，浏览器已关闭")
+                # 同账号去重：启动登录 / 监测重登可能正在为同一账号开窗。此处的请求
+                # 若直接排队等 BROWSER_LOCK，会在前者成功后立刻再开一次窗，并且用的
+                # 是排队前读到的旧 Cookie 快照（可能为空），表现为「刚登录成功关闭
+                # 浏览器，马上又弹一次账号密码登录」。后到者直接跳过即可。
+                if not qn_login_begin(qn):
+                    log(f"[*] ({idx}/{total}) 千牛 {qn} 已有登录/验证在途，跳过本次重复登录")
+                    continue
+                try:
+                    acc = store.get_qn_accounts().get(qn, {}) or {}
+                    pwd = acc.get("password", "")
+                    # 只注入本账号自己的 Cookie 快照；浏览器是一次性空 Profile（无痕），
+                    # 用完即删，因此账号之间不会串登录态。快照通过 seed_provider 在
+                    # 真正拿到浏览器锁后再读取，确保用的是最新一份。
+                    seed = acc.get("cookies", []) or []
+                    log(f"[*] ({idx}/{total}) {purpose}：{qn}")
+                    # open_and_login 内部持有 BROWSER_LOCK，保证同一时刻只有一个浏览器；
+                    # 结束时无论成功失败都会关闭浏览器并删除临时 Profile。
+                    cookies = browser.open_and_login(
+                        qn, pwd, chrome, purpose=purpose, seed_cookies=seed,
+                        seed_provider=lambda q=qn: (
+                            store.get_qn_accounts().get(q, {}) or {}).get("cookies", []) or [])
+                    if not cookies:
+                        # 成功时 open_and_login 内部已回写 Cookie(login_ok=True)；失败则标记
+                        reason = "登录/验证未成功（超时、账号密码错误或被风控拒绝）"
+                        store.set_qn_status(qn, False, error=reason)
+                        notify("登录失败", f"千牛  {qn}：{reason}")
+                    else:
+                        log(f"[+] ({idx}/{total}) {qn} 登录完成，浏览器已关闭")
+                finally:
+                    qn_login_end(qn)
         self._bg(work, self._refresh_after_qn_login)
 
     def _refresh_after_qn_login(self):
