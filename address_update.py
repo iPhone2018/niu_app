@@ -641,7 +641,9 @@ def redo_order(record: dict, new_address: str) -> tuple[bool, str]:
     target_addr = addr_list[2]
     log(f"[*] 更新退货地址入参：contactId={target_addr.get('contactId', '')} "
         f"原地址={target_addr.get('adr', '')}")
-    if not _apply_update_address(qn_session, target_addr, new_info, csrf):
+    ok_addr = _apply_update_address(qn_session, target_addr, new_info, csrf)
+    log(f"[*] 更新退货地址（店铺地址）返回：ok={ok_addr}")
+    if not ok_addr:
         return False, "地址更新失败"
 
     new_address_id = target_addr.get("contactId", "")

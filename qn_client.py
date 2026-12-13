@@ -152,6 +152,30 @@ def _resp_text(resp) -> str:
         return ""
 
 
+_LOG_PHONE_RE = re.compile(r"1[3-9]\d{9}")
+
+
+def _mask_mobile(value) -> str:
+    """日志脱敏：手机号仅保留前 3 位与后 4 位。"""
+    p = str(value or "").strip()
+    if len(p) < 7:
+        return p
+    return f"{p[:3]}****{p[-4:]}"
+
+
+def _mask_log_text(text: str) -> str:
+    """日志脱敏：把文本里出现的手机号替换为脱敏形式。"""
+    return _LOG_PHONE_RE.sub(lambda m: _mask_mobile(m.group(0)), str(text or ""))
+
+
+def _log_snippet(text: str, limit: int = 800) -> str:
+    """日志展示响应体：压成单行并截断，避免刷屏。"""
+    s = _mask_log_text(text).replace("\r", " ").replace("\n", " ").strip()
+    if len(s) <= limit:
+        return s
+    return s[:limit] + f"...(共 {len(s)} 字)"
+
+
 def _parse_jsonp(text: str) -> dict:
     """解析 mtop 的 JSONP 响应体。
 
@@ -544,11 +568,16 @@ class QnSession:
         mobile = (new_info.get("mobilePhone") or "").strip()
         adr = (new_info.get("adr") or "").strip()
         if not (contact_name and mobile and adr):
-            log("    [!] 解析结果缺少姓名/电话/地址，拒绝覆盖")
+            log(f"    [!] 解析结果缺少姓名/电话/地址，拒绝覆盖："
+                f"姓名={contact_name or '-'} 电话={_mask_mobile(mobile) or '-'} "
+                f"地址={adr or '-'}")
             return False
         division_id = str(new_info.get("divisionId") or "").strip()
         if not division_id:
-            log("    [!] 缺少 divisionId，拒绝覆盖")
+            log(f"    [!] 缺少 divisionId，拒绝覆盖："
+                f"省={new_info.get('provinceName', '')} "
+                f"市={new_info.get('cityName', '')} "
+                f"区={new_info.get('districtName', '')} 地址={adr}")
             return False
         area_id = division_id[:6] if len(division_id) >= 6 else division_id
         data = {
@@ -582,7 +611,29 @@ class QnSession:
         def _send(sess):
             return sess.post(url, data=data, headers=headers, timeout=30)
 
+        def _log_req(tag: str):
+            log(f"    [更新地址·请求{tag}] contactId={data.get('contactId', '')} "
+                f"ignoreCheck={data.get('ignoreCheck', '')} "
+                f"姓名={data.get('contactName', '')} "
+                f"电话={_mask_mobile(data.get('mobilePhone', ''))} "
+                f"省={data.get('provinceName', '')} 市={data.get('cityName', '')} "
+                f"区={data.get('districtName', '')} 镇={data.get('townName', '')} "
+                f"areaId={data.get('areaId', '')} divisionId={data.get('divisionId', '')} "
+                f"adr={data.get('adr', '')}")
+
+        def _log_resp(tag: str, resp):
+            status = getattr(resp, "status_code", "?")
+            text = _resp_text(resp)
+            success = None
+            try:
+                success = resp.json().get("success")
+            except Exception:
+                success = None
+            log(f"    [更新地址·响应{tag}] HTTP {status} success={success} "
+                f"body={_log_snippet(text)}")
+
         try:
+            _log_req("①")
             resp = self.guarded(_send, purpose="更新退货地址", expect_json=True,
                                 verify_url=config.DEFAULT_VERIFY_URL)
         except NeedVerifyException:
@@ -590,16 +641,19 @@ class QnSession:
         except Exception as e:
             log(f"    [!] 更新地址异常: {e}")
             return False
+        _log_resp("①", resp)
         safe_sleep(0.8)
         try:
             if resp.json().get("success", False):
                 return True
-        except Exception:
+        except Exception as e:
+            log(f"    [!] 更新地址响应非 JSON 解析失败: {e} body={_log_snippet(_resp_text(resp))}")
             return False
         # 首次失败：ignoreCheck 重试
         data["ignoreCheck"] = "true"
         log("    [*] 首次提交失败，ignoreCheck=true 重试...")
         try:
+            _log_req("②")
             resp = self.guarded(_send, purpose="更新退货地址(ignoreCheck)", expect_json=True,
                                 verify_url=config.DEFAULT_VERIFY_URL)
         except NeedVerifyException:
@@ -607,10 +661,12 @@ class QnSession:
         except Exception as e:
             log(f"    [!] 重试异常: {e}")
             return False
+        _log_resp("②", resp)
         safe_sleep(0.8)
         try:
             return resp.json().get("success", False) is True
-        except Exception:
+        except Exception as e:
+            log(f"    [!] 更新地址重试响应非 JSON 解析失败: {e} body={_log_snippet(_resp_text(resp))}")
             return False
 
     # ---------- 订单退货地址（mtop）----------
