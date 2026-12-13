@@ -539,10 +539,7 @@ class App:
                 self._safe_refresh()
                 if not self._closing:
                     try:
-                        self.refresh_update_combos()
-                        self.refresh_verify_filters()
-                        self._refresh_verify_shops()
-                        self.refresh_diagnosis_filters_all()
+                        self.refresh_shop_filter_combos()
                     except Exception:
                         pass
                     try:
@@ -676,9 +673,7 @@ class App:
             return
         store.set_qz_password(acc.strip(), pwd.strip())
         self.refresh_qz_tree()
-        self.refresh_update_combos()
-        self.refresh_verify_filters()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     def del_qz(self):
         qz = self._selected_qz()
@@ -689,9 +684,7 @@ class App:
         store.remove_qz(qz)
         self.refresh_qz_tree()
         self.refresh_shop_tree()
-        self.refresh_update_combos()
-        self.refresh_verify_filters()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     def login_selected_qz(self):
         qz = self._selected_qz()
@@ -728,9 +721,7 @@ class App:
 
     def _refresh_after_qz_login(self):
         self._do_refresh()
-        self.refresh_update_combos()
-        self.refresh_verify_filters()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     def sync_shops(self):
         qz = self._selected_qz()
@@ -754,7 +745,20 @@ class App:
     def _refresh_after_shop_config(self):
         """店铺配置变化后同步刷新各页签的账号/店铺下拉。"""
         self.refresh_shop_tree()
+        self.refresh_shop_filter_combos()
+
+    def refresh_shop_filter_combos(self):
+        """统一刷新所有页签的「雀手账号 / 店铺」下拉。
+
+        账号登录态或店铺配置变化后必须调用，避免某些页签仍停留在旧列表
+        （例如登录/同步店铺/配置千牛后，「地址核对」及「记录查询」的店铺下拉
+        看不到新店铺）。refresh_update_combos / refresh_verify_filters /
+        refresh_record_filters 内部各自联动其账号下的店铺下拉，
+        refresh_diagnosis_filters_all 覆盖两个明细页签。
+        """
         self.refresh_update_combos()
+        self.refresh_verify_filters()
+        self.refresh_record_filters()
         self.refresh_diagnosis_filters_all()
 
     def add_shop_manual(self):
@@ -851,9 +855,7 @@ class App:
 
     def _refresh_after_qn_login(self):
         self.refresh_shop_tree()
-        self.refresh_update_combos()
-        self._refresh_verify_shops()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     def toggle_shop(self):
         qz, shop = self._selected_qz(), self._selected_shop()
@@ -863,8 +865,7 @@ class App:
         new_enabled = not item.get("enabled", True)
         store.upsert_shop(qz, shop, enabled=new_enabled)
         self.refresh_shop_tree()
-        self.refresh_update_combos()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     def remove_shop(self):
         qz, shop = self._selected_qz(), self._selected_shop()
@@ -874,8 +875,7 @@ class App:
             return
         store.remove_shop(qz, shop)
         self.refresh_shop_tree()
-        self.refresh_update_combos()
-        self.refresh_diagnosis_filters_all()
+        self.refresh_shop_filter_combos()
 
     # ==================== 地址更新页签 ====================
     def _build_update_tab(self):
