@@ -177,7 +177,7 @@ def get_record(rid: int) -> dict | None:
 
 def _where(review_status: str, result: str, time_start: str, time_end: str,
            qz: str, shop: str, qn: str, tid_keyword: str,
-           trigger_source: str) -> tuple[str, list]:
+           trigger_source: str, fail_reasons: list | None = None) -> tuple[str, list]:
     sql = " WHERE 1=1"
     args: list = []
     if review_status:
@@ -186,6 +186,12 @@ def _where(review_status: str, result: str, time_start: str, time_end: str,
     if result:
         sql += " AND result=?"
         args.append(result)
+    # 失败原因多选：空列表/None 视为「全部」，不追加条件
+    clean_reasons = [str(x).strip() for x in (fail_reasons or []) if str(x).strip()]
+    if clean_reasons:
+        placeholders = ",".join("?" for _ in clean_reasons)
+        sql += f" AND TRIM(COALESCE(fail_reason,'')) IN ({placeholders})"
+        args.extend(clean_reasons)
     if time_start:
         sql += " AND op_time>=?"
         args.append(f"{time_start} 00:00:00")
@@ -214,10 +220,11 @@ def query_records(*, review_status: str = "", result: str = "",
                   time_start: str = "", time_end: str = "",
                   qz: str = "", shop: str = "", qn: str = "",
                   tid_keyword: str = "", trigger_source: str = "",
+                  fail_reasons: list | None = None,
                   limit: int = 50, offset: int = 0) -> list:
     """多条件查询，按操作时间逆序分页返回 dict 列表。"""
     where, args = _where(review_status, result, time_start, time_end, qz, shop,
-                         qn, tid_keyword, trigger_source)
+                         qn, tid_keyword, trigger_source, fail_reasons)
     sql = ("SELECT * FROM update_records" + where +
            " ORDER BY op_time DESC, id DESC LIMIT ? OFFSET ?")
     args += [int(limit), int(offset)]
@@ -229,14 +236,25 @@ def query_records(*, review_status: str = "", result: str = "",
 def count_records(*, review_status: str = "", result: str = "",
                   time_start: str = "", time_end: str = "",
                   qz: str = "", shop: str = "", qn: str = "",
-                  tid_keyword: str = "", trigger_source: str = "") -> int:
+                  tid_keyword: str = "", trigger_source: str = "",
+                  fail_reasons: list | None = None) -> int:
     """与 query_records 同条件的总数，用于分页。"""
     where, args = _where(review_status, result, time_start, time_end, qz, shop,
-                         qn, tid_keyword, trigger_source)
+                         qn, tid_keyword, trigger_source, fail_reasons)
     with _conn() as conn:
         row = conn.execute("SELECT COUNT(*) AS n FROM update_records" + where,
                            args).fetchone()
     return int(row["n"])
+
+
+def distinct_fail_reasons() -> list:
+    """库中实际出现过的失败原因（去重、去空白），供「失败原因」多选下拉使用。"""
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT TRIM(fail_reason) AS r FROM update_records "
+            "WHERE TRIM(COALESCE(fail_reason,''))<>'' ORDER BY r"
+        ).fetchall()
+    return [r["r"] for r in rows if r["r"]]
 
 
 def cleanup_expired(days: int | None = None) -> int:

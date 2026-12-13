@@ -6,9 +6,9 @@ import threading
 import tkinter as tk
 from datetime import datetime, timedelta
 from queue import Empty
-from tkinter import messagebox, scrolledtext, simpledialog, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
-import address_update, address_verify, browser, config, store, update_records
+import address_update, address_verify, browser, config, excel_export, store, update_records
 import diagnosis, diagnosis_collect
 from common import LOG_QUEUE, NOTIFY_QUEUE, STOP_EVENT
 from common import TaskStoppedException, log, notify
@@ -542,6 +542,7 @@ class App:
                         self.refresh_update_combos()
                         self.refresh_verify_filters()
                         self._refresh_verify_shops()
+                        self.refresh_diagnosis_filters_all()
                     except Exception:
                         pass
                     try:
@@ -677,6 +678,7 @@ class App:
         self.refresh_qz_tree()
         self.refresh_update_combos()
         self.refresh_verify_filters()
+        self.refresh_diagnosis_filters_all()
 
     def del_qz(self):
         qz = self._selected_qz()
@@ -689,6 +691,7 @@ class App:
         self.refresh_shop_tree()
         self.refresh_update_combos()
         self.refresh_verify_filters()
+        self.refresh_diagnosis_filters_all()
 
     def login_selected_qz(self):
         qz = self._selected_qz()
@@ -727,6 +730,7 @@ class App:
         self._do_refresh()
         self.refresh_update_combos()
         self.refresh_verify_filters()
+        self.refresh_diagnosis_filters_all()
 
     def sync_shops(self):
         qz = self._selected_qz()
@@ -745,7 +749,13 @@ class App:
                 if name:
                     store.upsert_shop(qz, name, shop_id=str(sid) if sid else "")
             log(f"[+] 已同步 {qz} 的 {len(users)} 家店铺")
-        self._bg(work, self.refresh_shop_tree)
+        self._bg(work, self._refresh_after_shop_config)
+
+    def _refresh_after_shop_config(self):
+        """店铺配置变化后同步刷新各页签的账号/店铺下拉。"""
+        self.refresh_shop_tree()
+        self.refresh_update_combos()
+        self.refresh_diagnosis_filters_all()
 
     def add_shop_manual(self):
         qz = self._selected_qz()
@@ -757,7 +767,7 @@ class App:
             return
         sid = simpledialog.askstring("手动添加店铺", "shopId（可留空，之后点【同步店铺】补全）", parent=self.root)
         store.upsert_shop(qz, name.strip(), shop_id=(sid or "").strip())
-        self.refresh_shop_tree()
+        self._refresh_after_shop_config()
 
     def configure_qn(self):
         qz, shop = self._selected_qz(), self._selected_shop()
@@ -773,7 +783,7 @@ class App:
             return
         store.set_qn_account(qn.strip(), pwd.strip())
         store.upsert_shop(qz, shop, qn_account=qn.strip())
-        self.refresh_shop_tree()
+        self._refresh_after_shop_config()
 
     def login_qn(self):
         """按选中店铺顺序，逐个登录其绑定的千牛账号（可多选，串行执行）。"""
@@ -843,6 +853,7 @@ class App:
         self.refresh_shop_tree()
         self.refresh_update_combos()
         self._refresh_verify_shops()
+        self.refresh_diagnosis_filters_all()
 
     def toggle_shop(self):
         qz, shop = self._selected_qz(), self._selected_shop()
@@ -853,6 +864,7 @@ class App:
         store.upsert_shop(qz, shop, enabled=new_enabled)
         self.refresh_shop_tree()
         self.refresh_update_combos()
+        self.refresh_diagnosis_filters_all()
 
     def remove_shop(self):
         qz, shop = self._selected_qz(), self._selected_shop()
@@ -863,6 +875,7 @@ class App:
         store.remove_shop(qz, shop)
         self.refresh_shop_tree()
         self.refresh_update_combos()
+        self.refresh_diagnosis_filters_all()
 
     # ==================== 地址更新页签 ====================
     def _build_update_tab(self):
@@ -1142,6 +1155,8 @@ class App:
                    style="Danger.TButton").pack(side=tk.LEFT, padx=(10, 0))
         ttk.Button(btn_row, text="查 询", command=self.reset_and_query_verify,
                    style="Query.TButton").pack(side=tk.RIGHT)
+        ttk.Button(btn_row, text="导出 Excel", command=self.export_verify_records,
+                   style="Ghost.TButton").pack(side=tk.RIGHT, padx=(0, 8))
 
         # ---------- 分页条（先于表格 pack 到底部，避免被裁切） ----------
         pager = ttk.Frame(f)
@@ -1703,6 +1718,8 @@ class App:
 
     def _on_verify_double_click(self, event):
         """双击记录行：编辑核对结果与备注内容，并同步备注到订单。"""
+        if self._copy_order_cell_if_dblclick(self.v_tree, event, "订单号"):
+            return
         iid = self.v_tree.identify_row(event.y)
         if not iid:
             return
@@ -1859,6 +1876,12 @@ class App:
         self.ur_time.set("全部")
         self.ur_time.grid(row=1, column=3, padx=(0, 24), pady=4, sticky=tk.EW)
 
+        # 第二行右侧：失败原因（多选，可选项来自库中实际失败原因去重；空选=全部）
+        _lab("失败原因", 1, 4)
+        self.ur_fail = MultiSelect(filt, width=18, placeholder="全部（多选）",
+                                   on_change=self._on_fail_reason_change)
+        self.ur_fail.widget().grid(row=1, column=5, pady=4, sticky=tk.EW)
+
         # 第三行：左侧批量审核按钮，右侧查询按钮
         btn_row = ttk.Frame(filt)
         btn_row.grid(row=2, column=0, columnspan=6, pady=(8, 0), sticky=tk.EW)
@@ -1868,6 +1891,8 @@ class App:
                    style="Danger.TButton").pack(side=tk.LEFT, padx=(10, 0))
         ttk.Button(btn_row, text="查 询", command=self.reset_and_query,
                    style="Query.TButton").pack(side=tk.RIGHT)
+        ttk.Button(btn_row, text="导出 Excel", command=self.export_update_records,
+                   style="Ghost.TButton").pack(side=tk.RIGHT, padx=(0, 8))
 
         # 表格：勾选(tree列) / 店铺名称 / 订单号 / 千牛地址 / 雀手地址 /
         # 更新结果 / 失败原因 / 操作时间 / 审核状态
@@ -1979,6 +2004,7 @@ class App:
         self.ur_shop["values"] = shop_values
         if self.ur_shop.get() not in shop_values:
             self.ur_shop.set("全部")
+        self._refresh_fail_reason_options()
 
     @staticmethod
     def _record_time_range(text: str) -> tuple[str, str]:
@@ -2023,14 +2049,39 @@ class App:
         time_start, time_end = self._record_time_range(self.ur_time.get())
         shop = self.ur_shop.get()
         shop = "" if shop in ("", "全部") else shop
+        fail_reasons = self.ur_fail.get() if getattr(self, "ur_fail", None) else []
         return dict(review_status=review, result=result,
                     time_start=time_start, time_end=time_end,
                     shop=shop,
-                    tid_keyword=self.ur_tid.get().strip())
+                    tid_keyword=self.ur_tid.get().strip(),
+                    fail_reasons=fail_reasons)
+
+    def _on_fail_reason_change(self):
+        """失败原因多选变化：回到第 1 页并按新条件重新查询。"""
+        self.ur_page = 1
+        self.query_update_records()
+
+    def _refresh_fail_reason_options(self):
+        """同步「失败原因」下拉可选值（保留已选项），空值/空白自动排除。
+
+        仅当可选集合发生变化时才重建菜单，避免每次条件变化都重建下拉菜单
+        （多选时反复重建会导致正在展开的菜单被关闭）。
+        """
+        ms = getattr(self, "ur_fail", None)
+        if ms is None:
+            return
+        try:
+            opts = update_records.distinct_fail_reasons()
+        except Exception:
+            return
+        if opts == list(getattr(ms, "options", [])):
+            return
+        ms.set_options(opts, keep=True)
 
     def query_update_records(self):
         """按当前过滤条件查询当前页，按操作时间逆序。"""
         import math
+        self._refresh_fail_reason_options()
         flt = self._record_filters()
         self.ur_total = update_records.count_records(**flt)
         total_pages = max(1, math.ceil(self.ur_total / self.ur_page_size))
@@ -2148,6 +2199,8 @@ class App:
 
     def _on_record_double_click(self, event):
         """双击记录行：打开人工重做弹窗（输入新地址，单独更新该订单）。"""
+        if self._copy_order_cell_if_dblclick(self.ur_tree, event, "订单号"):
+            return
         iid = self.ur_tree.identify_row(event.y)
         if not iid:
             return
@@ -2195,6 +2248,131 @@ class App:
                 log(f"[!] 订单 {rec['order_tid']} 人工重做失败：{reason}")
             self.root.after(0, self.query_update_records)
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------- 导出 Excel（按当前过滤条件导出全部匹配记录，不受分页限制） ----------
+    def _ask_export_path(self, default_name: str):
+        return filedialog.asksaveasfilename(
+            parent=self.root, title="导出 Excel",
+            initialdir=config.APP_DIR, initialfile=default_name,
+            defaultextension=".xlsx",
+            filetypes=[("Excel 工作簿", "*.xlsx")])
+
+    def export_update_records(self):
+        """地址更新记录：按当前查询条件导出全部匹配记录为 .xlsx。"""
+        try:
+            self._refresh_fail_reason_options()
+            flt = self._record_filters()
+            total = update_records.count_records(**flt)
+            rows = (update_records.query_records(limit=total, offset=0, **flt)
+                    if total else [])
+            headers = ("店铺名称", "订单号", "千牛地址", "雀手地址",
+                       "更新结果", "失败原因", "操作时间", "审核状态")
+            data = []
+            for r in rows:
+                review_text = update_records.REVIEW_TEXT.get(
+                    r["review_status"], r["review_status"])
+                data.append((
+                    r["shop_name"], r["order_tid"], r["old_address"],
+                    r["new_address"],
+                    "成功" if r["result"] == "success" else "失败",
+                    r["fail_reason"], r["op_time"], review_text))
+            path = self._ask_export_path(
+                f"地址更新记录_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+            if not path:
+                return
+            excel_export.write_xlsx(path, headers, data, sheet_name="地址更新记录")
+            log(f"[+] 已导出地址更新记录 {len(data)} 条 -> {path}")
+            messagebox.showinfo("导出完成",
+                                f"已导出 {len(data)} 条记录到：\n{path}")
+        except Exception as e:
+            import traceback
+            log(traceback.format_exc())
+            messagebox.showerror("导出失败", f"导出地址更新记录失败：{e}")
+
+    def export_verify_records(self):
+        """地址核对记录：按当前查询条件导出全部匹配记录为 .xlsx。"""
+        try:
+            flt = self._v_filters()
+            total = address_verify.count_results(**flt)
+            rows = (address_verify.query_results(limit=total, offset=0, **flt)
+                    if total else [])
+            headers = self.V_COLS
+            data = []
+            for r in rows:
+                review_text = address_verify.REVIEW_TEXT.get(
+                    r["review_status"], r["review_status"])
+                data.append((
+                    r["shop"], r["tid"], r["merchant_addr"], r["upstream_addr"],
+                    r["result"], r["memo"], r["ts"], review_text))
+            path = self._ask_export_path(
+                f"地址核对记录_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+            if not path:
+                return
+            excel_export.write_xlsx(path, headers, data, sheet_name="地址核对记录")
+            log(f"[+] 已导出地址核对记录 {len(data)} 条 -> {path}")
+            messagebox.showinfo("导出完成",
+                                f"已导出 {len(data)} 条记录到：\n{path}")
+        except Exception as e:
+            import traceback
+            log(traceback.format_exc())
+            messagebox.showerror("导出失败", f"导出地址核对记录失败：{e}")
+
+    # ---------- 双击订单号单元格复制 ----------
+    def _flash_toast(self, x_root: int, y_root: int, text: str):
+        """在鼠标位置短暂显示一条提示（约 1.1 秒后自动消失）。"""
+        try:
+            top = tk.Toplevel(self.root)
+            top.wm_overrideredirect(True)
+            try:
+                top.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            tk.Label(top, text=text, bg="#1e293b", fg="#ffffff",
+                     padx=10, pady=5, font=("Helvetica", 10)).pack()
+            top.wm_geometry(f"+{x_root + 12}+{y_root + 14}")
+
+            def _close():
+                try:
+                    if top.winfo_exists():
+                        top.destroy()
+                except tk.TclError:
+                    pass
+
+            self.root.after(1100, _close)
+        except Exception:
+            pass
+
+    def _copy_order_cell_if_dblclick(self, tree, event, order_header: str) -> bool:
+        """若双击落在「订单号」列且非空，则复制其文本并提示，返回 True。
+
+        - 仅当单元格区域为 cell 且列名等于 order_header 时命中；
+        - 空值（或占位符 "-"）不复制，但仍返回 True 以吞掉该列的双击；
+        - 其他列返回 False，交回原有双击逻辑处理。
+        """
+        try:
+            region = tree.identify("region", event.x, event.y)
+            if region != "cell":
+                return False
+            col = tree.identify_column(event.x)
+            if not col.startswith("#") or not col[1:].isdigit():
+                return False
+            cols = list(tree["columns"])
+            idx = int(col[1:]) - 1
+            if not (0 <= idx < len(cols)) or cols[idx] != order_header:
+                return False
+            iid = tree.identify_row(event.y)
+            if not iid:
+                return False
+            text = tree.set(iid, col)
+            text = "" if text is None else str(text).strip()
+            if not text or text == "-":
+                return True
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self._flash_toast(event.x_root, event.y_root, f"已复制订单号：{text}")
+            return True
+        except tk.TclError:
+            return False
 
     def _checked_ids(self) -> list[int]:
         return [int(i) for i in self.ur_checked
@@ -2394,6 +2572,18 @@ class App:
         tree.bind("<Motion>", lambda e: self._show_cell_tip(
             tree, f"_diag_tip_{module}", e, len(cols)))
         tree.bind("<Leave>", lambda e: self._schedule_hide_tip(f"_diag_tip_{module}"))
+
+    def refresh_diagnosis_filters_all(self):
+        """刷新两个经营诊断页签的「雀手账号 / 店铺」可选项。
+
+        登录状态、账号或店铺配置变化后必须调用，否则下拉仍是初始化（登录前）
+        计算出的空列表，用户会看到「看不到任何雀手账号/店铺」。
+        """
+        for module in (diagnosis.MODULE_FST_REFUND, diagnosis.MODULE_PICKUP):
+            try:
+                self.refresh_diagnosis_filters(module)
+            except Exception:
+                pass
 
     def refresh_diagnosis_filters(self, module: str):
         st = self._diag[module]
@@ -2664,6 +2854,8 @@ class App:
     def _diag_double_click(self, module: str, event):
         st = self._diag[module]
         tree = st["tree"]
+        if self._copy_order_cell_if_dblclick(tree, event, "订单编号"):
+            return
         iid = tree.identify_row(event.y)
         if not iid:
             return

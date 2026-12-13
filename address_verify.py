@@ -500,6 +500,20 @@ def _pick(item: dict, *keys):
     return ""
 
 
+# 备注接口 update_refund_memo 写入的字段名（refundMemo）；列表响应通常以同名键返回。
+# 兼容少量可能的命名差异，且把 0/False 等「无备注」等价形式归一为空串。
+_REFUND_MEMO_KEYS = ("refundMemo", "refund_memo", "memo")
+
+
+def _refund_memo_text(item: dict) -> str:
+    """从退款列表项解析「处理备注」文本，空/0/False 视为无备注。"""
+    raw = _pick(item, *_REFUND_MEMO_KEYS)
+    text = "" if raw is None else str(raw).strip()
+    if text.lower() in ("", "0", "false", "none", "null"):
+        return ""
+    return text
+
+
 def _resolve_shop_ids(client, qz: str, shop: str) -> list:
     # shopId 在【同步店铺】时已随店铺一起落库，这里直接取用；
     # 不再临时调用店铺列表接口兜底，缺失由调用方提示重新同步。
@@ -554,6 +568,14 @@ def _verify_one_shop(qz: str, shop: str, start_date: str, end_date: str,
             if not refund_id:
                 log(f"[!] 订单 {tid} 缺少 refundId，跳过")
                 stats["skipped"] += 1
+                continue
+            # 退款单已有处理备注（备注更新接口写入的同一 refundMemo 字段）：
+            # 视为已处理，跳过核对且不写 results，仅记日志、计入 memo_skipped。
+            existing_memo = _refund_memo_text(item)
+            if existing_memo:
+                log(f"[=] {qz}/{shop} 订单 {tid} 退款单 {refund_id} 已存在处理备注"
+                    f"（{existing_memo!r}），跳过核对、不写入 results")
+                stats["memo_skipped"] = stats.get("memo_skipped", 0) + 1
                 continue
             if not merchant_addr or not upstream_addr:
                 missing = []
@@ -610,7 +632,7 @@ def run_verify(pairs: list, start_date: str, end_date: str):
             "地址一致性判断仅支持大模型，请先在「大模型配置」中填写 base_url 与 api_key")
 
     total = {"checked": 0, "noted": 0, "diff": 0, "skipped": 0,
-             "failed": 0, "unverifiable": 0}
+             "failed": 0, "unverifiable": 0, "memo_skipped": 0}
     log(f"[*] 地址核对开始，共 {len(pairs)} 个店铺")
     for qz, shop in pairs:
         check_stop()
@@ -624,5 +646,6 @@ def run_verify(pairs: list, start_date: str, end_date: str):
             total["failed"] += 1
     log(f"[*] 地址核对完成：新核对 {total['checked']} 笔，"
         f"一致并备注 {total['noted']} 笔，不一致 {total['diff']} 笔，"
+        f"已有备注跳过 {total.get('memo_skipped', 0)} 笔，"
         f"无法核对 {total.get('unverifiable', 0)} 笔（地址缺失，仅记日志不落库），"
         f"跳过 {total['skipped']} 笔，失败 {total['failed']} 项")
