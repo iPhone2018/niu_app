@@ -82,12 +82,13 @@ DEFAULT_VERIFY_URL = "https://myseller.taobao.com/home.htm/trade-platform/tp/sol
 RISK_DENY_BACKOFF = (20, 40, 80, 150, 240, 300)
 
 # 千牛接口的账号级调用节流（秒）：分两级，按「同一千牛账号」独立累计。
-# 1) 订单列表查询（asyncSold.htm）——实测唯一会把风控从「给滑块」升级为
-#    「链接拒绝(deny)」的接口（间隔 0.5s、约 40 次即触发），按 30 秒保守执行。
+# 1) 订单列表查询（asyncSold.htm，地址更新的批量订单查询）——实测唯一会把风控
+#    从「给滑块」升级为「链接拒绝(deny)」的接口（间隔 0.5s、约 40 次即触发），
+#    按 10 秒执行。
 # 2) 其它千牛接口（地址解析、地址列表、退货地址更新、mtop 修改订单地址、
-#    回查校验、登录态探测）——按 8 秒执行（原安全下限 5 秒之上留余量）。
-QN_ORDER_QUERY_MIN_INTERVAL = 30
-QN_API_MIN_INTERVAL = 8
+#    回查校验、登录态探测）——按 5 秒执行。
+QN_ORDER_QUERY_MIN_INTERVAL = 10
+QN_API_MIN_INTERVAL = 5
 # 兼容旧名（订单查询曾是唯一节流点），与通用接口间隔同义。
 QN_QUERY_MIN_INTERVAL = QN_API_MIN_INTERVAL
 
