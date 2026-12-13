@@ -501,17 +501,21 @@ def _pick(item: dict, *keys):
 
 
 # 备注接口 update_refund_memo 写入的字段名（refundMemo）；列表响应通常以同名键返回。
-# 兼容少量可能的命名差异，且把 0/False 等「无备注」等价形式归一为空串。
+# 兼容少量可能的命名差异；备注是自由文本，"0"/"false" 等字符串内容都算有效备注。
 _REFUND_MEMO_KEYS = ("refundMemo", "refund_memo", "memo")
 
 
 def _refund_memo_text(item: dict) -> str:
-    """从退款列表项解析「处理备注」文本，空/0/False 视为无备注。"""
+    """从退款列表项解析「处理备注」文本。
+
+    None / False / 空串（含纯空白）视为无备注；其余任何字符串内容
+    （包括 "0"、"false" 等）均视为有备注。本程序自身只会写 "1" 或空值，
+    "0" 只可能来自外部/人工填写，应作为有效备注处理。
+    """
     raw = _pick(item, *_REFUND_MEMO_KEYS)
-    text = "" if raw is None else str(raw).strip()
-    if text.lower() in ("", "0", "false", "none", "null"):
+    if raw is None or raw is False:
         return ""
-    return text
+    return str(raw).strip()
 
 
 def _resolve_shop_ids(client, qz: str, shop: str) -> list:
