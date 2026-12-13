@@ -2410,9 +2410,19 @@ class App:
     DIAG_DATE_OPTIONS = ["全部", "今日", "昨日", "近7天", "近30天"]
 
     def _diag_display_cols(self, module: str) -> list:
-        """表格展示列顺序：店铺名称 -> 模块数据列 -> 实时日期 -> 处理状态 -> 备注。"""
-        return (["店铺名称"] + diagnosis.column_headers(module)
-                + ["实时日期", "处理状态", "备注"])
+        """表格展示列顺序：店铺名称 -> 模块数据列（订单编号后紧跟处理状态/备注） -> 实时日期。"""
+        cols = ["店铺名称"]
+        inserted = False
+        for c in diagnosis.column_headers(module):
+            cols.append(c)
+            if c == "订单编号":
+                cols.extend(["处理状态", "备注"])
+                inserted = True
+        if not inserted:
+            # 极端兜底：模块无「订单编号」列时，处理状态/备注放在数据列之后
+            cols.extend(["处理状态", "备注"])
+        cols.append("实时日期")
+        return cols
 
     def _build_diagnosis_tab(self, module: str, f):
         st = {
@@ -2768,18 +2778,20 @@ class App:
             tree.delete(i)
         page_ids = {str(r["id"]) for r in rows}
         st["checked"] &= page_ids
-        cols = diagnosis.column_headers(module)
+        display_cols = self._diag_display_cols(module)
         for idx, r in enumerate(rows):
             iid = str(r["id"])
             payload = r.get("payload") or {}
-            data_vals = []
-            for h in cols:
+            cell = {
+                "店铺名称": r["shop_name"] or "",
+                "实时日期": r["crawl_date"] or "",
+                "处理状态": r["process_status"] or diagnosis.STATUS_PROCESSABLE,
+                "备注": r["note"] or "",
+            }
+            for h in diagnosis.column_headers(module):
                 v = payload.get(h)
-                data_vals.append("-" if v in (None, "") else v)
-            values = ([r["shop_name"] or ""] + data_vals
-                      + [r["crawl_date"] or "",
-                         r["process_status"] or diagnosis.STATUS_PROCESSABLE,
-                         r["note"] or ""])
+                cell[h] = "-" if v in (None, "") else v
+            values = [cell.get(c, "") for c in display_cols]
             tree.insert("", tk.END, iid=iid,
                         image=(st["chk_on"] if iid in st["checked"]
                                else st["chk_off"]),
