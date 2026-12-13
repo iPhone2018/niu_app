@@ -1236,14 +1236,8 @@ class App:
         # 执行选择：仅列出登录模块中已登录的雀手账号（多选）
         self.ve_qz.set_options(list(store.get_logged_in_qz_accounts().keys()))
         self._refresh_verify_shops()
-        # 核对记录 · 店铺名称下拉：同步登录管理中已登录雀手账号下的店铺
-        logged_qzs = list(store.get_logged_in_qz_accounts().keys())
-        shops = []
-        for q in logged_qzs:
-            for name in (store.get_shops(q) or {}).keys():
-                if name and name not in shops:
-                    shops.append(name)
-        shop_values = ["全部"] + shops
+        # 核对记录 · 店铺名称下拉：以实际产生的记录为准（记录表去重店铺）
+        shop_values = ["全部"] + address_verify.distinct_shops()
         self.vf_shop["values"] = shop_values
         if self.vf_shop.get() not in shop_values:
             self.vf_shop.set("全部")
@@ -1993,14 +1987,8 @@ class App:
         self.ur_total = 0
 
     def refresh_record_filters(self):
-        """店铺名称下拉：仅登录模块中已登录雀手账号下的店铺。"""
-        logged_qzs = list(store.get_logged_in_qz_accounts().keys())
-        shops = []
-        for q in logged_qzs:
-            for name in (store.get_shops(q) or {}).keys():
-                if name and name not in shops:
-                    shops.append(name)
-        shop_values = ["全部"] + shops
+        """店铺名称下拉：以实际产生的记录为准（记录表去重店铺）。"""
+        shop_values = ["全部"] + update_records.distinct_shops()
         self.ur_shop["values"] = shop_values
         if self.ur_shop.get() not in shop_values:
             self.ur_shop.set("全部")

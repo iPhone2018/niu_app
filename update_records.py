@@ -257,6 +257,16 @@ def distinct_fail_reasons() -> list:
     return [r["r"] for r in rows if r["r"]]
 
 
+def distinct_shops() -> list:
+    """库中实际产生过的店铺（去重、去空白），供「店铺名称」下拉使用。"""
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT TRIM(shop_name) AS s FROM update_records "
+            "WHERE TRIM(COALESCE(shop_name,''))<>'' ORDER BY s"
+        ).fetchall()
+    return [r["s"] for r in rows if r["s"]]
+
+
 def cleanup_expired(days: int | None = None) -> int:
     """删除超过保留天数的记录。默认 RECORD_KEEP_DAYS（环境变量可调）。"""
     d = RECORD_KEEP_DAYS if days is None else int(days)

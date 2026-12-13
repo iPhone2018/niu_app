@@ -226,6 +226,20 @@ def _where(shop: str = "", result: str = "", review_status: str = "",
     return sql, params
 
 
+def distinct_shops() -> list:
+    """库中实际产生过的店铺（去重、去空白），供「店铺名称」下拉使用。"""
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT TRIM(shop) AS s FROM results "
+            "WHERE TRIM(COALESCE(shop,''))<>'' "
+            "AND COALESCE(result,'') <> '无法核对' ORDER BY s"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows if r[0]]
+
+
 def query_results(*, shop: str = "", result: str = "", review_status: str = "",
                   time_range: str = "", qz: str = "", tid_keyword: str = "",
                   limit: int = 50, offset: int = 0) -> list:
