@@ -469,7 +469,7 @@ def compare_addresses(a: str, b: str) -> tuple[bool, str]:
                 headers={"Authorization": f"Bearer {cfg['api_key']}",
                          "Content-Type": "application/json"},
                 json=payload,
-                timeout=40,
+                timeout=60,
             )
             # 大模型响应体必须完整记录
             try:

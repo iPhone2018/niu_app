@@ -1340,34 +1340,47 @@ class App:
             ver_ev = stop_event("verify")
             err_title = err_msg = None
             stopped = False
+            round_no = 0
             while not (ver_ev.is_set() or STOP_EVENT.is_set()):
+                round_no += 1
+                round_started = datetime.now()
                 self.root.after(0, lambda: self.ve_status.config(
                     text="正在核对…", fg="#666"))
-                log(f"\n[核对] [*] 开始地址核对：{start} ~ {end}，共 {len(pairs)} 个店铺")
+                log(f"\n[核对] [*] 开始地址核对（第 {round_no} 轮）："
+                    f"{start} ~ {end}，共 {len(pairs)} 个店铺")
+                round_ok = True
                 try:
                     address_verify.run_verify(pairs, start, end)
                 except address_verify.LLMNotConfiguredError as e:
+                    # 未配置大模型属配置错误，无法自愈，终止任务
                     err_title, err_msg = "未配置大模型", str(e)
-                    break
-                except address_verify.LLMCompareError as e:
-                    err_title, err_msg = "大模型调用异常", str(e)
                     break
                 except TaskStoppedException:
                     stopped = True
                     break
                 except Exception as e:
-                    err_title, err_msg = "核对异常", str(e)
+                    # 单轮异常（大模型抖动、雀手风控、网络等）不结束任务：
+                    # 记录后进入下一轮重试，避免「一次异常导致整晚停摆」。
+                    round_ok = False
+                    elapsed = (datetime.now() - round_started).total_seconds()
+                    log(f"[核对] [!] 第 {round_no} 轮执行异常"
+                        f"（耗时 {elapsed:.1f}s）：{e}")
                     import traceback
                     log(traceback.format_exc())
-                    break
+                    self.root.after(0, lambda n=round_no, iv=interval: self.ve_status.config(
+                        text=f"⚠ 第 {n} 轮异常，{iv} 分钟后重试…", fg="#c00"))
+                else:
+                    elapsed = (datetime.now() - round_started).total_seconds()
+                    log(f"[核对] [*] 第 {round_no} 轮核对完成，耗时 {elapsed:.1f}s")
                 if ver_ev.is_set() or STOP_EVENT.is_set():
                     stopped = True
                     break
-                log(f"[核对] [*] 本轮核对结束，{interval} 分钟后再次执行...")
-                # 本轮完成：先把状态改为「本轮完成」，再等待下一轮
-                self.root.after(0, lambda iv=interval: self.ve_status.config(
-                    text=f"✓ 本轮核对完成（{iv} 分钟后再次执行）", fg="#0a7a2f"))
-                # 分钟级等待，期间每秒检查停止信号
+                if round_ok:
+                    log(f"[核对] [*] 本轮核对结束，{interval} 分钟后再次执行...")
+                    # 本轮完成：先把状态改为「本轮完成」，再等待下一轮
+                    self.root.after(0, lambda iv=interval: self.ve_status.config(
+                        text=f"✓ 本轮核对完成（{iv} 分钟后再次执行）", fg="#0a7a2f"))
+                # 分钟级等待，期间每秒检查停止信号（异常轮同样等待后再重试）
                 for _ in range(interval * 60):
                     if ver_ev.wait(1) or STOP_EVENT.is_set():
                         break
