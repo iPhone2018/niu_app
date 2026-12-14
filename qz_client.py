@@ -243,7 +243,7 @@ class QzClient:
                                   headers=config.QZ_JSON_HEADERS, data=form, timeout=20)
         if resp is None:
             return None
-        safe_sleep(0.3)
+        safe_sleep(0.5)
         check_stop()
         # 防止接口污染雀手 cookie
         cookies_after = self.session.cookies.get_dict()

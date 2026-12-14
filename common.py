@@ -79,22 +79,11 @@ def is_stopped(scope: str | None = None) -> bool:
 BROWSER_LOCK = threading.Lock()
 
 # 雀手重登按账号串行：Monitor 探活重登、业务 ensure_alive 自愈、启动登录与手动登录
-# 若并发对同一账号登录，会各自回写 Cookie 快照并互相覆盖（可能造成会话互踢）。
-# 这里按账号提供独立锁，不同账号之间仍可并行。
-_QZ_RELOGIN_LOCKS = {}
-_QZ_RELOGIN_LOCKS_GUARD = threading.Lock()
-
-
-def qz_relogin_lock(qz: str) -> threading.Lock:
-    """取得某个雀手账号的登录互斥锁（按账号粒度，线程安全地按需创建）。"""
-    key = str(qz or "")
-    with _QZ_RELOGIN_LOCKS_GUARD:
-        lock = _QZ_RELOGIN_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _QZ_RELOGIN_LOCKS[key] = lock
-        return lock
-
+# 统一复用下面的 login_begin/login_wait/login_end（与千牛同一套「统一登录源」）：
+# 同一账号同一时刻只有一个登录执行者，其余模块等待其完成后直接从 store 复用最新
+# Cookie，避免并发重登各自回写快照、互相覆盖导致会话互踢。
+# 注：历史实现另有一套 qz_relogin_lock（裸 Lock），已移除——两套互斥机制并存时
+# Monitor 与业务线程各持不同锁，仍能并发登录同一账号，正是抢占登录的根因。
 
 # 同账号「登录/验证在途」去重（雀手、千牛共用一套）：
 # 任一模块决定为某账号登录/验证时先登记「在途」，后到者不再自己重复开一次登录，

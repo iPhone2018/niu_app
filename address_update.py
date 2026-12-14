@@ -276,7 +276,7 @@ def _fetch_orders(qz_client: QzClient, shop_ids: list, start_date: str, end_date
         all_orders.extend(page_data)
         log(f"    第{page}页 {len(page_data)} 条，累计 {len(all_orders)}")
         page += 1
-        safe_sleep(0.3)
+        safe_sleep(0.5)
     return all_orders
 
 
@@ -298,7 +298,7 @@ def _query_orders_with_fallback(qn_session: QnSession, tids: list, batch_size: i
             oid = str(mo.get("id", ""))
             if oid:
                 found[oid] = mo
-        safe_sleep(0.8)
+        safe_sleep(0.5)
     missing = [t for t in uniq if t not in found]
     if missing:
         log(f"    [*] 逐个补查缺失订单 {len(missing)} 个...")
@@ -392,7 +392,7 @@ def run_for_shop(qz: str, shop: str, start_date: str, end_date: str) -> tuple[in
         batch = target_ids[i:i + 20]
         log(f"    [*] 供应商地址批次 {i + 1}~{i + len(batch)}")
         addr_map.update(qz_client.get_shop_addr(batch))
-        safe_sleep(0.2)
+        safe_sleep(0.5)
 
     succ = fail = 0
     final = {}  # tid -> refund_address
@@ -530,7 +530,7 @@ def run_for_shop(qz: str, shop: str, start_date: str, end_date: str) -> tuple[in
                 _save(tid, ok=False, reason=f"mtop成功但地址未生效:{msg}", old_addr=old_addr,
                       new_addr=qz_addr_display, order_time=order_time)
                 fail += 1
-            safe_sleep(1)
+            safe_sleep(0.5)
         except TaskStoppedException:
             raise
         except NeedVerifyException as e:

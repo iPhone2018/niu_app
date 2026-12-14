@@ -950,9 +950,9 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                         except Exception as e:
                             log(f"    [!] 点击登录异常（可能已提交）: {e}")
                 else:
-                    log(f"[+] 已带登录态打开（{reason}），无需重新登录，等待自动通过滑块/手动完成短信验证")
+                    log(f"[+] 已带登录态打开（{reason}），无需重新登录，等待手动完成滑块/短信验证")
                 log("=" * 60)
-                log(f"  ⚠️【{purpose}】滑块验证由程序自动拖动通过（连续失败会转为等待人工）")
+                log(f"  ⚠️【{purpose}】滑块验证需人工手动拖动完成（程序不再自动滑动，会一直等待）")
                 log("  若出现短信验证码，请在浏览器中手动输入，程序会一直等待直到通过。")
                 if wait_timeout and wait_timeout > 0:
                     log(f"  程序最多等待 {wait_timeout} 秒，验证完成后自动导出 Cookie 并关闭浏览器。")
@@ -962,6 +962,11 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                 last_tip = ""
                 start = time.time()
                 slider_attempt = 0
+                # 【人工滑动模式开关】监测逻辑保持不变，但自动滑动在此处停用：
+                # 识别到滑块后不再由程序自动拖动，而是「无限等待用户手动滑动通过
+                # 后继续」。下面完整的自动滑动调用代码与注释全部保留，仅通过该
+                # 开关关闭，便于以后需要时恢复自动拖动。
+                AUTO_SLIDE_ENABLED = False
                 # 自动拖动最多尝试的次数。真机实测：账号被密集重试推到高风控态后，
                 # 服务端对任何滑动都回 code:300，继续自动拖动只会加重风控、把
                 # 「给滑块」升级成「直接拒绝」。因此超过上限就停止自动拖动，
@@ -1005,13 +1010,15 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                         if not human_verify_seen:
                             human_verify_seen = True
                             log("[*] 识别到人机/滑块/短信验证，已切换为无限等待人工完成"
-                                "（不受宽限时间/超时关窗影响）")
+                                "（不受宽限时间/超时关窗影响）。请在浏览器中手动拖动滑块"
+                                "或完成短信验证，验证通过后程序会自动继续。")
                         # 验证页一旦出现就彻底禁用超时放弃，直到验证真正完成
                         wait_timeout = 0
 
                     # ② 滑块验证：自动拖动通过；连续失败到上限后停止自动拖动，
                     # 转为等待人工完成（避免继续加重风控）
-                    if not sms_waiting and on_verify and not auto_slide_given_up:
+                    if (AUTO_SLIDE_ENABLED and not sms_waiting and on_verify
+                            and not auto_slide_given_up):
                         status, smsg = slider.try_solve(page, slider_attempt + 1)
                         if status == "solved":
                             log(f"[+] ✅ 滑块验证已自动通过（{smsg}），继续等待页面跳转")
@@ -1075,6 +1082,29 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                             log("[*] 当前验证不是滑块（可能为图片/点选等），请人工完成")
                     elif not sms_waiting:
                         no_slider_tip = False
+                        # 人工滑动模式下自动滑动分支不会执行，但「拒绝页」监测必须保留：
+                        # 验证页存在却没有任何可拖动滑块（如服务端直接拒绝）时，仍按
+                        # 原逻辑回退重试或退出，避免无滑块可完成时无限干等。
+                        if (on_verify and not AUTO_SLIDE_ENABLED
+                                and is_pure_deny_page(page)):
+                            # 服务端风控升级为「直接拒绝」页时，没有任何可完成的滑块/短信；
+                            # 先回退到工作台首页重新触发一次正常风控（通常能拿到滑块），
+                            # 仍被拒绝才明确提示并退出，避免用户误以为程序没弹验证/卡死。
+                            if not deny_retried:
+                                deny_retried = True
+                                log("[*] 检测到『访问被拒绝』页（无滑块/短信可完成），"
+                                    "回退到工作台首页重新触发验证")
+                                try:
+                                    page.goto(config.TARGET_URL,
+                                              wait_until="domcontentloaded", timeout=60000)
+                                    safe_sleep(3)
+                                except Exception as e:
+                                    log(f"    [!] 回退打开工作台失败: {e}")
+                                continue
+                            log("[!] 服务端已直接拒绝（无滑块/短信可完成），关闭验证窗口，"
+                                "转由调用方做递增退避探测，解除后自动继续")
+                            _set_outcome("deny")
+                            break
 
                     if require_business_page:
                         on_target = _on_target_page(page, start_url)

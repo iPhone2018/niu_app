@@ -550,11 +550,23 @@ class App:
         self._bg(work)
 
     def _startup_login_qz(self, qz: str, pwd: str) -> bool:
-        from common import qz_relogin_lock
+        from common import qz_login_begin, qz_login_end, qz_login_wait
         log(f"[启动] 雀手登录：{qz}")
-        client = QzClient()
-        # 与监测/业务自愈/手动登录互斥：避免同一账号并发登录互相覆盖 Cookie 快照
-        with qz_relogin_lock(qz):
+        # 与监测/业务自愈/手动登录共用同一套「统一登录源」（qz_login_*）：
+        # 同一账号同一时刻只允许一个登录执行者，后到者复用其写回的 Cookie 快照。
+        if not qz_login_begin(qz):
+            log(f"[启动] 雀手 {qz} 已有登录在途，等待其完成后复用 Cookie...")
+            if not qz_login_wait(qz):
+                log(f"[!] 雀手 {qz} 等待在途登录超时")
+                self._safe_refresh()
+                return False
+            ok = bool((store.get_qz_accounts().get(qz, {}) or {}).get("cookies"))
+            log(f"[+] 雀手 {qz} 已复用进行中登录完成后的 Cookie" if ok
+                else f"[!] 雀手 {qz} 在途登录结束后仍未取得可用 Cookie")
+            self._safe_refresh()
+            return ok
+        try:
+            client = QzClient()
             try:
                 ok = client.login(qz, pwd)
             except TaskStoppedException:
@@ -571,6 +583,8 @@ class App:
                 store.set_qz_status(qz, False, error=reason)
                 log(f"[!] 雀手 {qz} 启动登录失败（{reason}）")
                 notify("登录失败", f"雀手  {qz}：{reason}\n请检查账号/密码或稍后重试。")
+        finally:
+            qz_login_end(qz)
         self._safe_refresh()
         return ok
 
@@ -697,7 +711,7 @@ class App:
             self._login_qz_bg(qz_list)
 
     def _login_qz_bg(self, qz_list):
-        from common import qz_relogin_lock
+        from common import qz_login_begin, qz_login_end, qz_login_wait
 
         def work():
             for qz in qz_list:
@@ -705,10 +719,21 @@ class App:
                 if not pwd:
                     log(f"[!] 雀手账号 {qz} 无密码，跳过")
                     continue
-                log(f"[*] 雀手登录：{qz}")
-                client = QzClient()
-                # 与监测/业务自愈/启动登录互斥，避免并发登录互相覆盖 Cookie 快照
-                with qz_relogin_lock(qz):
+                # 手动登录与监测/业务自愈/启动登录共用「统一登录源」：已有在途登录时
+                # 不再重复登录，等待其完成后直接复用写回的 Cookie 快照。
+                if not qz_login_begin(qz):
+                    log(f"[*] 雀手 {qz} 已有登录在途，等待其完成后复用 Cookie...")
+                    if not qz_login_wait(qz):
+                        log(f"[!] 雀手 {qz} 等待在途登录超时")
+                        continue
+                    if (store.get_qz_accounts().get(qz, {}) or {}).get("cookies"):
+                        log(f"[+] 雀手 {qz} 已复用进行中登录完成后的 Cookie")
+                    else:
+                        log(f"[!] 雀手 {qz} 在途登录结束后仍未取得可用 Cookie")
+                    continue
+                try:
+                    log(f"[*] 雀手登录：{qz}")
+                    client = QzClient()
                     ok = client.login(qz, pwd)
                     if ok:
                         store.set_qz_cookies(qz, client.session.cookies.get_dict(), True)
@@ -717,6 +742,8 @@ class App:
                         store.set_qz_status(qz, False, error=reason)
                         notify("登录失败",
                                f"雀手  {qz}：{reason}\n请检查账号/密码或稍后重试。")
+                finally:
+                    qz_login_end(qz)
         self._bg(work, self._refresh_after_qz_login)
 
     def _refresh_after_qz_login(self):

@@ -14,7 +14,7 @@ import time
 
 import config, store
 from common import (BROWSER_LOCK, TaskStoppedException, log, notify,
-                    qn_login_begin, qn_login_end, qz_relogin_lock)
+                    qn_login_begin, qn_login_end, qz_login_begin, qz_login_end)
 from qn_client import QnSession
 from qz_client import QzClient
 
@@ -102,26 +102,32 @@ class Monitor(threading.Thread):
         if not self._relogin_allowed(f"qz:{qz}"):
             log(f"[监测] 雀手 {qz} 近期已尝试自动重登，本轮跳过")
             return
-        log(f"[监测] 雀手 {qz} 登录态失效，自动重新登录...")
+        # 同账号在途去重：业务自愈 / 启动登录 / 手动登录可能正为该账号登录。
+        # 与千牛保持一致——拿不到单飞权就本轮跳过，直接复用先到者写回的 Cookie，
+        # 绝不并发再登一次（否则两份快照互相覆盖，可能把对方会话踢下线）。
+        if not qz_login_begin(qz):
+            log(f"[监测] 雀手 {qz} 已有登录在途，本轮跳过自动重登")
+            return
         try:
-            # 按账号加锁：避免与业务 ensure_alive、启动登录、手动登录并发登录并互相覆盖 Cookie
-            with qz_relogin_lock(qz):
-                client = QzClient()
-                if client.login(qz, pwd):
-                    store.set_qz_cookies(qz, client.session.cookies.get_dict(), True)
-                    log(f"[+] 雀手 {qz} 自动重登成功，已更新 Cookie")
-                else:
-                    reason = client.last_error or "账号或密码错误"
-                    log(f"[!] 雀手 {qz} 自动重登失败（{reason}）")
-                    store.set_qz_status(qz, False, error=reason)
-                    notify("登录失败",
-                           f"雀手  {qz}：{reason}\n请检查账号/密码或稍后重试。")
+            log(f"[监测] 雀手 {qz} 登录态失效，自动重新登录...")
+            client = QzClient()
+            if client.login(qz, pwd):
+                store.set_qz_cookies(qz, client.session.cookies.get_dict(), True)
+                log(f"[+] 雀手 {qz} 自动重登成功，已更新 Cookie")
+            else:
+                reason = client.last_error or "账号或密码错误"
+                log(f"[!] 雀手 {qz} 自动重登失败（{reason}）")
+                store.set_qz_status(qz, False, error=reason)
+                notify("登录失败",
+                       f"雀手  {qz}：{reason}\n请检查账号/密码或稍后重试。")
         except TaskStoppedException:
             return
         except Exception as e:
             log(f"[!] 雀手 {qz} 自动重登异常: {e}")
             store.set_qz_status(qz, False, error=f"重登异常：{e}")
             notify("登录失败", f"雀手  {qz}：自动重登异常（{e}）")
+        finally:
+            qz_login_end(qz)
 
     @staticmethod
     def _active_shop_qn_accounts() -> set:
