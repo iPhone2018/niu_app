@@ -307,6 +307,8 @@ class QnSession:
         # 最近一次浏览器验证的结局："ok" / "deny" / "fail" / ""，供 guarded 区分
         # 「验证窗口里是拒绝页（应转递增退避探测）」与「验证未完成（可重开窗口）」。
         self.last_verify_outcome = ""
+        # 本会话已同步到的 Cookie 版本号；store 版本更新即代表快照被其它模块刷新
+        self._cookies_ver = 0
         self.reload_cookies()
 
     def reload_cookies(self):
@@ -321,9 +323,26 @@ class QnSession:
                 )
             except Exception:
                 continue
+        self._cookies_ver = store.get_qn_cookies_ver(self.qn)
 
     def has_cookies(self) -> bool:
         return len(self.session.cookies) > 0
+
+    def _sync_if_newer(self) -> bool:
+        """store 中的 Cookie 快照若已被其它模块刷新，则同步到本会话。
+
+        返回 True 表示发生了同步（本会话已换成最新 Cookie）。这是「统一登录源」的
+        关键：别的线程登录/验证成功后本会话不再用旧 Cookie 重新触发验证，而是直接
+        复用最新 Cookie 继续调用接口。
+        """
+        if not self.qn:
+            return False
+        ver = store.get_qn_cookies_ver(self.qn)
+        if ver and ver != self._cookies_ver:
+            self.reload_cookies()
+            log(f"[*] 千牛 {self.qn} 已同步其它模块刷新后的最新 Cookie")
+            return True
+        return False
 
     # ---------- 风控守卫 ----------
     def guarded(self, send_fn, purpose: str, expect_json: bool = False,
@@ -348,6 +367,9 @@ class QnSession:
 
         while True:
             check_stop()
+            # 统一登录源：若其它模块已重登并刷新了 store 快照，先换用最新 Cookie，
+            # 避免本会话用旧 Cookie 再次触发验证/登录而互相踢下线。
+            self._sync_if_newer()
             # 账号级接口节流：guarded 是所有千牛接口的唯一出口，这里一处生效
             # 即覆盖全部接口（含重试/回查/探测）。订单列表查询走更严格的间隔。
             _wait_query_interval(self.qn, order_query=order_query)

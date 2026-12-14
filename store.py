@@ -146,6 +146,36 @@ def get_settings() -> dict:
     return load_store().get("settings", {})
 
 
+# ==================== Cookie 版本号（统一登录源的核心） ====================
+# 设计：所有模块都从 store 读取 Cookie 快照，但各自把 Cookie 复制进内存会话。
+# 一旦某个线程完成登录/验证并调用 set_*_cookies 写回快照，这里的版本号递增；
+# 其它仍在运行的模块据此判断「快照已被刷新」，直接 `reload` 复用最新 Cookie，
+# 而不是拿旧会话再探测/再登录，从而避免同一账号被多线程反复重登互踢
+# （新登录把旧会话踢下线 → 旧会话探测失败 → 又触发登录 → 再踢回去）。
+_COOKIE_VER = {}
+_COOKIE_VER_LOCK = threading.Lock()
+_COOKIE_VER_SEQ = 0
+
+
+def _bump_cookie_ver(kind: str, name: str) -> int:
+    """递增并返回某账号的 Cookie 版本号（kind: "qz" / "qn"）。"""
+    global _COOKIE_VER_SEQ
+    with _COOKIE_VER_LOCK:
+        _COOKIE_VER_SEQ += 1
+        _COOKIE_VER[(kind, str(name))] = _COOKIE_VER_SEQ
+        return _COOKIE_VER_SEQ
+
+
+def get_qz_cookies_ver(qz: str) -> int:
+    with _COOKIE_VER_LOCK:
+        return _COOKIE_VER.get(("qz", str(qz)), 0)
+
+
+def get_qn_cookies_ver(qn: str) -> int:
+    with _COOKIE_VER_LOCK:
+        return _COOKIE_VER.get(("qn", str(qn)), 0)
+
+
 def set_qz_password(qz: str, password: str):
     def m(d):
         d["qz_accounts"].setdefault(qz, {})
@@ -167,6 +197,9 @@ def set_qz_cookies(qz: str, cookies: dict, login_ok: bool = True):
             d["qz_accounts"][qz]["login_fail"] = False
             d["qz_accounts"][qz]["last_error"] = ""
     update(m)
+    # 写回 Cookie 快照 = 产生新会话：递增版本号，通知其它模块同步复用
+    if login_ok:
+        _bump_cookie_ver("qz", qz)
 
 
 def set_qz_status(qz: str, login_ok: bool, error: str = None):
@@ -225,6 +258,9 @@ def set_qn_cookies(qn: str, cookies: list, login_ok: bool = True):
             d["qn_accounts"][qn]["login_fail"] = False
             d["qn_accounts"][qn]["last_error"] = ""
     update(m)
+    # 写回 Cookie 快照 = 产生新会话：递增版本号，通知其它模块同步复用
+    if login_ok:
+        _bump_cookie_ver("qn", qn)
 
 
 def set_qn_status(qn: str, login_ok: bool, error: str = None):

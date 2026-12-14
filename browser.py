@@ -189,6 +189,88 @@ def _close_via_cdp(port: int):
         pass
 
 
+def _apply_window_fullscreen(context, page) -> bool:
+    """把当前验证窗口切换为「全屏」，让页面自适应铺满屏幕。
+
+    为什么不用 Chrome 启动参数：macOS 下 `--start-maximized` 常被忽略；且
+    Playwright 在「CDP 已连接浏览器」上用新上下文 new_page() 会另开一个默认尺寸
+    窗口，启动参数对它并不生效。因此改用 CDP `Browser.setWindowBounds` 在页面
+    创建后显式设置窗口状态：全屏 → 最大化 → 按屏幕可用尺寸铺满，逐级兜底。
+
+    仅调整窗口尺寸，不改变任何滑块/短信验证逻辑；失败也不影响验证流程。
+    """
+    try:
+        cdp = context.new_cdp_session(page)
+        wid = cdp.send("Browser.getWindowForTarget")["windowId"]
+    except Exception as e:
+        log(f"[!] 获取浏览器窗口信息失败（不影响验证）: {e}")
+        return False
+    for state in ("fullscreen", "maximized"):
+        try:
+            cdp.send("Browser.setWindowBounds",
+                     {"windowId": wid, "bounds": {"windowState": state}})
+            log(f"[*] 浏览器窗口已切换为{'全屏' if state == 'fullscreen' else '最大化'}")
+            return True
+        except Exception as e:
+            log(f"[!] 设置浏览器窗口为 {state} 失败: {e}")
+    try:
+        size = page.evaluate(
+            "() => ({w: window.screen.availWidth, h: window.screen.availHeight})")
+        cdp.send("Browser.setWindowBounds", {
+            "windowId": wid,
+            "bounds": {"left": 0, "top": 0,
+                       "width": int(size["w"]), "height": int(size["h"]),
+                       "windowState": "normal"},
+        })
+        log(f"[*] 浏览器窗口已按屏幕可用尺寸铺满（{size['w']}x{size['h']}）")
+        return True
+    except Exception as e:
+        log(f"[!] 设置浏览器窗口尺寸失败（不影响验证）: {e}")
+    return False
+
+
+def _primary_screen_size() -> tuple[int, int]:
+    """返回主屏可用宽高（逻辑像素）；获取失败时回退 1440x900。
+
+    跨平台实现：
+    - Windows：SystemParametersInfoW(SPI_GETWORKAREA) 取工作区（已排除任务栏）；
+    - macOS：Finder 桌面窗口边界（减去菜单栏高度）；
+    - 其它/失败：回退 1440x900。
+    仅用于给 Chrome 传 --window-size，不影响任何验证逻辑。
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            rect = _RECT()
+            # SPI_GETWORKAREA = 0x0030：返回主屏工作区，已扣除任务栏
+            ok = ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0)
+            if ok:
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w > 800 and h > 600:
+                    return w, h
+        elif sys.platform == "darwin":
+            out = subprocess.run(
+                ["osascript", "-e",
+                 'tell application "Finder" to get bounds of window of desktop'],
+                capture_output=True, text=True, timeout=3,
+            ).stdout.strip()
+            parts = [int(x.strip()) for x in out.split(",")]
+            if len(parts) == 4:
+                w, h = parts[2] - parts[0], parts[3] - parts[1]
+                if w > 800 and h > 600:
+                    return w, max(600, h - 25)
+    except Exception:
+        pass
+    return 1440, 900
+
+
 def ensure_chrome_debugging(port: int, profile_dir: str, user_chrome_path: str = "") -> bool:
     """确保指定端口上的 Chrome 处于可 CDP 连接状态。"""
     if is_port_open(port) and _is_cdp_healthy(port):
@@ -206,6 +288,7 @@ def ensure_chrome_debugging(port: int, profile_dir: str, user_chrome_path: str =
                 os.remove(p)
             except Exception:
                 pass
+    scr_w, scr_h = _primary_screen_size()
     cmd = [
         chrome,
         f"--remote-debugging-port={port}",
@@ -218,8 +301,14 @@ def ensure_chrome_debugging(port: int, profile_dir: str, user_chrome_path: str =
         "--disable-metrics",
         "--disable-metrics-reporting",
         "--disable-logging",
+        # 窗口自适应屏幕：优先按主屏实际尺寸指定窗口大小并最大化；
+        # macOS 下 --start-maximized 常被忽略，--window-size 作为可靠兜底。
+        # 仅影响窗口尺寸，不改变任何验证逻辑。
+        "--start-maximized",
+        f"--window-size={scr_w},{scr_h}",
+        "--window-position=0,0",
     ]
-    log(f"[*] 启动 Chrome（端口 {port}）...")
+    log(f"[*] 启动 Chrome（端口 {port}，窗口 {scr_w}x{scr_h}）...")
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(15):
         safe_sleep(1)
@@ -234,35 +323,23 @@ def ensure_chrome_debugging(port: int, profile_dir: str, user_chrome_path: str =
 
 
 def ensure_closed(port: int):
-    """关闭浏览器：CDP 优雅关闭 → 端口未释放则强制 kill。保留 Profile。
+    """关闭浏览器：直接结束占用端口的 Chrome，并快速确认端口释放。
 
-    注意：通过 CDP 连接的浏览器，Playwright 的 browser.close() 只会断开连接，
-    并不会结束 Chrome 进程；因此绝不能据此判定“已关闭”，必须以端口是否真正
-    释放为准，否则会残留带着登录态的 Chrome 进程。
+    为什么不再走 CDP 优雅关闭：connect_over_cdp 场景下 browser.close() 通常只
+    断开连接、并不结束无痕窗口进程（日志每轮都是“未优雅退出”），为它保留超时
+    等待纯属白等；而且旧实现用 with ThreadPoolExecutor，退出 with 会
+    shutdown(wait=True) 继续等线程，进一步拖慢关窗。
+    这里改为：端口在 → 直接 kill -9 → 快速轮询端口释放（最多约 1.5 秒）。
+    Cookie 已在此前导出并写回快照，直接结束进程不会丢失登录态。
     """
     if not is_port_open(port):
         return
-    import concurrent.futures
-    # 1) 先尝试优雅关闭（可能成功，也可能只是断开）
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            fut = ex.submit(_close_via_cdp, port)
-            try:
-                fut.result(timeout=6)
-            except concurrent.futures.TimeoutError:
-                pass
-    except Exception:
-        pass
-    # 2) 等待端口真正释放，最多约 6 秒
+    log(f"[*] 关闭 Chrome（端口 {port}）...")
+    _kill_chrome_by_port(port)
     for _ in range(10):
         if not is_port_open(port):
             break
-        safe_sleep(0.6)
-    # 3) 仍未释放 -> 强制结束占用该端口的进程
-    if is_port_open(port):
-        log(f"[*] Chrome 未优雅退出，强制结束端口 {port} 的进程")
-        _kill_chrome_by_port(port)
-    safe_sleep(1.2)
+        safe_sleep(0.15)
     _unregister_port(port)
 
 
@@ -617,6 +694,79 @@ def _inject_cookies(context, seed_cookies: list | None) -> int:
         return 0
 
 
+def _export_cookies_via_cdp(context, page) -> list:
+    """通过 CDP Network.getAllCookies 导出当前浏览器窗口的 Cookie。
+
+    复用启动窗口（--incognito）时，Playwright 的 context.cookies() 可能读不到
+    实际上下文里的 Cookie（返回空），导致「已登录却导出 0 条」。CDP 直接读取
+    浏览器 Cookie 存储，与注入路径对称，能稳定拿到最新 Cookie。
+    失败时回退 context.cookies()；均失败返回空列表（上层按未获取处理）。
+    """
+    try:
+        cdp = context.new_cdp_session(page)
+        res = cdp.send("Network.getAllCookies")
+        out = []
+        for c in res.get("cookies", []) or []:
+            name = c.get("name") or ""
+            domain = c.get("domain") or ""
+            if not name or not domain:
+                continue
+            item = {
+                "name": name,
+                "value": c.get("value", ""),
+                "domain": domain,
+                "path": c.get("path") or "/",
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure": bool(c.get("secure", False)),
+            }
+            exp = c.get("expires")
+            if isinstance(exp, (int, float)) and exp > 0:
+                item["expires"] = exp
+            ss = c.get("sameSite")
+            if isinstance(ss, str) and ss in _VALID_SAME_SITE:
+                item["sameSite"] = ss
+            out.append(item)
+        return out
+    except Exception as e:
+        log(f"[!] CDP 导出 Cookie 失败，回退上下文导出: {e}")
+        try:
+            return context.cookies()
+        except Exception:
+            return []
+
+
+def _inject_cookies_via_cdp(context, page, seed_cookies: list | None) -> int:
+    """通过 CDP Network.setCookies 把 Cookie 写进「启动时那个浏览器窗口」的上下文。
+
+    与 Playwright 的 context.add_cookies 相比，CDP 直接作用于该 page 所属的
+    浏览器上下文（含 --incognito），注入后页面请求一定携带这些 Cookie，避免
+    「add_cookies 看似成功、请求却不带 Cookie」的问题。失败时回退 Playwright 注入；
+    再不成功只记日志、不中断验证流程（后续按未登录处理）。
+    """
+    items = _build_playwright_cookies(seed_cookies or [])
+    if not items:
+        return 0
+    try:
+        cdp = context.new_cdp_session(page)
+        cdp.send("Network.enable")
+        cdp_items = []
+        for it in items:
+            d = {"name": it["name"], "value": it["value"],
+                 "domain": it["domain"], "path": it["path"],
+                 "secure": it["secure"], "httpOnly": it["httpOnly"]}
+            if "expires" in it:
+                d["expires"] = it["expires"]
+            if "sameSite" in it:
+                d["sameSite"] = it["sameSite"]
+            cdp_items.append(d)
+        cdp.send("Network.setCookies", {"cookies": cdp_items})
+        log(f"[*] 已注入 {len(cdp_items)} 条 Cookie（保持已登录态，仅需完成滑动/短信验证）")
+        return len(cdp_items)
+    except Exception as e:
+        log(f"[!] CDP 注入 Cookie 失败，改用上下文注入: {e}")
+    return _inject_cookies(context, seed_cookies)
+
+
 # ==================== 浏览器会话（登录 / 验证通用）====================
 
 def _safe_name(name: str) -> str:
@@ -715,29 +865,19 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
         cookies = []
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-            # 关键：Chrome 以 --incognito 启动时，其窗口所在的 browser context 与
-            # Playwright 认定的上下文可能并不是同一个（CDP 里 page 的 browserContextId
-            # 与 Playwright context 对不上）。此时 add_cookies 看似成功、context.cookies()
-            # 也能读回，但页面请求根本不会携带这些 Cookie —— 表现为「Cookie 明明没过期，
-            # 却每次都被 302 回 loginmyseller 登录页、要求重新输入账号密码」。
-            # 因此用 Playwright 自建上下文（本身就是凭据隔离的无痕上下文）承载 Cookie 和
-            # 页面，并关掉 Chrome 启动时留下的那个空窗口，保证始终只有一个窗口。
-            try:
-                context = browser.new_context(viewport={"width": 1440, "height": 900})
-            except Exception as e:
-                log(f"[!] 创建无痕上下文失败，回退到浏览器默认上下文: {e}")
-                context = browser.contexts[0]
-            page = context.new_page()
-            for old_ctx in list(browser.contexts):
-                if old_ctx is context:
-                    continue
-                for old_page in list(old_ctx.pages):
-                    try:
-                        old_page.close()
-                    except Exception:
-                        pass
-            log(f"[*] 已接管无痕上下文（页面 {len(context.pages)} 个，启动时的空窗口已关闭）")
-            _inject_cookies(context, seed_cookies)
+            # 按需求「直接用浏览器打开」：复用启动时 Chrome 打开的那个窗口，
+            # 不新建 CDP 上下文/页面。该窗口里的 page 就是后续交互、滑动验证的页面。
+            # Cookie 通过 CDP Network.setCookies 注入到该窗口所属上下文，保证请求
+            # 真正携带 Cookie（仅用 add_cookies 可能因 incognito 上下文对不上而不生效）。
+            context = browser.contexts[0] if browser.contexts else None
+            if context is None:
+                log("[!] 未取到启动浏览器上下文，回退新建上下文")
+                context = browser.new_context(viewport=None)
+            page = context.pages[0] if context.pages else context.new_page()
+            log(f"[*] 已接管启动的浏览器窗口（页面 {len(context.pages)} 个）")
+            # 窗口自适应：把启动的这个窗口显式切成全屏（macOS 常忽略启动参数）。
+            _apply_window_fullscreen(context, page)
+            _inject_cookies_via_cdp(context, page, seed_cookies)
             try:
                 page.goto(start_url or config.TARGET_URL,
                           wait_until="domcontentloaded", timeout=60000)
@@ -1026,7 +1166,7 @@ def open_and_login(qn: str, password: str = "", user_chrome_path: str = "",
                 if slider_solved or sms_waiting:
                     log(f"[+] 本次验证方式：滑块自动通过 {slider_solved} 次"
                         f"{'；短信验证由人工完成' if sms_waiting else ''}")
-                cookies = _unique_cookies(context.cookies())
+                cookies = _unique_cookies(_export_cookies_via_cdp(context, page))
                 log(f"[+] 导出 Cookie {len(cookies)} 条")
                 _set_outcome("ok")
             else:

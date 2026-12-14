@@ -6,7 +6,8 @@ import json
 import requests
 
 import config, store
-from common import check_stop, log, qz_relogin_lock, request_with_retry, safe_sleep
+from common import (TaskStoppedException, check_stop, log, qz_login_begin,
+                    qz_login_end, qz_login_wait, request_with_retry, safe_sleep)
 
 
 class QzClient:
@@ -16,6 +17,8 @@ class QzClient:
         self.last_error = ""  # 最近一次登录失败原因（供界面/状态展示）
         # 最近一次会话探测结果：ok（正常）/ expired（会话失效）/ network（网络异常无法判定）
         self.session_state = ""
+        # 本会话已同步到的 Cookie 版本号；store 版本更新即代表快照被其它模块刷新
+        self._cookies_ver = 0
 
     # ---------- 构造 ----------
     @classmethod
@@ -25,16 +28,48 @@ class QzClient:
         cookies = (store.get_qz_accounts().get(qz, {}) or {}).get("cookies", {}) or {}
         for k, v in cookies.items():
             client.session.cookies.set(k, v)
+        client._cookies_ver = store.get_qz_cookies_ver(qz)
         return client
+
+    def has_cookies(self) -> bool:
+        return len(self.session.cookies) > 0
+
+    def _sync_if_newer(self) -> bool:
+        """store 中的 Cookie 快照若已被其它模块刷新，则同步到本会话。
+
+        返回 True 表示发生了同步（本会话已换成最新 Cookie）。这是「统一登录源」的
+        关键：别的线程登录成功后本会话不再用旧 Cookie 重登，而是直接复用新 Cookie。
+        """
+        if not self.qz:
+            return False
+        ver = store.get_qz_cookies_ver(self.qz)
+        if ver and ver != self._cookies_ver:
+            self._sync_session_from_store(self.qz)
+            self._cookies_ver = ver
+            self.session_state = ""
+            log(f"[*] 雀手 {self.qz} 已同步其它模块刷新后的最新 Cookie")
+            return True
+        return False
+
+    def _force_sync_from_store(self) -> bool:
+        """无条件从 store 重新载入 Cookie（用于等待在途登录完成后复用）。"""
+        if not self.qz:
+            return False
+        self._sync_session_from_store(self.qz)
+        self._cookies_ver = store.get_qz_cookies_ver(self.qz)
+        self.session_state = ""
+        return self.has_cookies()
 
     def ensure_alive(self) -> bool:
         """确保当前雀手会话可用（业务调用前的按需校验 + 自愈）。
 
+        - 先同步 store 中可能已被其它模块刷新的最新 Cookie；
         - 心跳正常 → 直接返回 True；
-        - 会话失效 → 用登录模块保存的密码自动重登一次，成功后回写 Cookie 快照，
-          并把新 Cookie 同步到当前会话，继续后续业务接口调用；
+        - 会话失效 → 走「统一登录源」：同账号已有登录在途则等待复用，
+          否则由本线程登录一次并写回快照，其它模块随后同步复用；
         - 无账号/无密码或重登失败 → 返回 False（交由调用方提示重新登录）。
         """
+        self._sync_if_newer()
         if self.get_relation_users() is not None:
             return True
         if self.session_state == "network":
@@ -45,10 +80,15 @@ class QzClient:
     def _relogin_if_expired(self) -> bool:
         """业务请求中途返回 isOk=False 时调用：仅当会话确实失效才静默重登。
 
+        - 若快照已被其它模块刷新（版本变新）→ 同步新 Cookie 并返回 True，调用方重试；
         - 心跳仍正常（isOk=False 属业务错误）→ 返回 False，调用方不应盲目重试；
         - 心跳因网络异常失败 → 返回 False，不把网络抖动当成登录失效；
         - 会话确实失效且重登成功 → 返回 True，调用方重试本次请求一次即可续跑。
         """
+        # 关键：先用版本号判断「是否已有别的模块登录成功」，有则直接复用，绝不重登。
+        # 否则会用刚被新登录踢下线的旧会话探测 → 必然失败 → 再登一次 → 互踢。
+        if self._sync_if_newer():
+            return True
         if self.get_relation_users() is not None:
             return False
         if self.session_state == "network":
@@ -57,19 +97,26 @@ class QzClient:
         return self._relogin_now()
 
     def _relogin_now(self) -> bool:
-        """执行一次静默重登（按账号加锁，避免与监测/启动/手动登录并发覆盖 Cookie）。"""
+        """执行一次静默重登（统一登录源：同账号同一时刻只允许一个登录执行者）。"""
         qz = self.qz
         pwd = (store.get_qz_accounts().get(qz, {}) or {}).get("password", "")
         if not (qz and pwd):
             return False
-        with qz_relogin_lock(qz):
-            # 双检：等锁期间可能已被其它线程重登成功，避免重复登录覆盖新 Cookie
-            if self.get_relation_users() is not None:
-                self._sync_session_from_store(qz)
-                return True
-            if self.session_state == "network":
-                log(f"[!] 雀手 {qz} 网络异常，跳过自动重登")
+        if not qz_login_begin(qz):
+            # 已有模块在为该账号登录/验证：阻塞等待其完成后直接复用最新 Cookie
+            log(f"[*] 雀手 {qz} 已有登录在途，等待其完成后复用 Cookie...")
+            if not qz_login_wait(qz):
+                log(f"[!] 雀手 {qz} 等待在途登录超时")
                 return False
+            if not self._force_sync_from_store():
+                log(f"[!] 雀手 {qz} 在途登录结束后仍未取得可用 Cookie")
+                return False
+            log(f"[+] 雀手 {qz} 已复用进行中登录完成后的最新 Cookie")
+            return True
+        try:
+            # 单飞权到手后先看快照是否已被更新（登记前/等待期间可能恰好完成）
+            if self._sync_if_newer():
+                return True
             log(f"[*] 雀手 {qz} 会话失效，自动重新登录...")
             fresh = QzClient()
             if not fresh.login(qz, pwd):
@@ -77,12 +124,17 @@ class QzClient:
                 store.set_qz_status(qz, False, error=fresh.last_error or "账号或密码错误")
                 return False
             new_cookies = fresh.session.cookies.get_dict()
+            # 写回快照会递增版本号，其它等待/运行中的模块据此同步复用同一份最新 Cookie
             store.set_qz_cookies(qz, new_cookies, True)
             self.session.cookies.clear()
             for k, v in new_cookies.items():
                 self.session.cookies.set(k, v)
+            self._cookies_ver = store.get_qz_cookies_ver(qz)
+            self.session_state = ""
             log(f"[+] 雀手 {qz} 自动重登成功，已更新 Cookie")
             return True
+        finally:
+            qz_login_end(qz)
 
     def _sync_session_from_store(self, qz: str):
         """把 store 中该账号最新的 Cookie 同步到当前会话（其它线程刚重登完时用）。"""

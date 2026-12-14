@@ -96,53 +96,87 @@ def qz_relogin_lock(qz: str) -> threading.Lock:
         return lock
 
 
-# 千牛同账号「登录/验证在途」去重：Monitor 自动重登与业务 _trigger_verify 可能同时
-# 决定为同一账号开浏览器，BROWSER_LOCK 只保证串行，仍会先后打开两次窗口。
-# 这里按账号标记在途任务：后到者等待先到者完成并复用其最新 Cookie，不再重复开窗。
-_QN_LOGIN_EVENTS = {}
-_QN_LOGIN_GUARD = threading.Lock()
+# 同账号「登录/验证在途」去重（雀手、千牛共用一套）：
+# 任一模块决定为某账号登录/验证时先登记「在途」，后到者不再自己重复开一次登录，
+# 而是等待先到者完成，然后从 store 同步其刚写回的最新 Cookie 直接复用。
+# 这就是「统一登录源」：同一账号同一时刻只有一个登录执行者，其余模块阻塞等待复用，
+# 从根本上避免多个线程各自重登、互相把对方刚建立的会话踢下线（重登互踢）。
+_LOGIN_EVENTS = {}
+_LOGIN_EVENTS_GUARD = threading.Lock()
+
+# 等待在途登录的默认上限（秒）。登录/验证可能含人工环节，给足时间；但必须有上限，
+# 避免先到者异常退出后后到者永久卡死。等待过程可被「停止」信号打断。
+LOGIN_WAIT_TIMEOUT = 600.0
 
 
-def qn_login_begin(qn: str) -> bool:
-    """尝试把某千牛账号标记为「登录/验证在途」。已有在途任务时返回 False。"""
-    key = str(qn or "")
-    with _QN_LOGIN_GUARD:
-        if key in _QN_LOGIN_EVENTS:
+def login_begin(key: str) -> bool:
+    """尝试把某登录域标记为「在途」。已有在途任务时返回 False（表示应由他人登录）。"""
+    k = str(key or "")
+    with _LOGIN_EVENTS_GUARD:
+        if k in _LOGIN_EVENTS:
             return False
-        _QN_LOGIN_EVENTS[key] = threading.Event()
+        _LOGIN_EVENTS[k] = threading.Event()
         return True
 
 
-def qn_login_end(qn: str):
+def login_end(key: str):
     """清除「在途」标记并唤醒等待者（必须放在 finally 中调用）。"""
-    key = str(qn or "")
-    with _QN_LOGIN_GUARD:
-        ev = _QN_LOGIN_EVENTS.pop(key, None)
+    k = str(key or "")
+    with _LOGIN_EVENTS_GUARD:
+        ev = _LOGIN_EVENTS.pop(k, None)
     if ev is not None:
         ev.set()
 
 
-def qn_login_wait(qn: str, timeout: float | None = None) -> bool:
-    """等待某千牛账号的在途登录结束。
+def login_wait(key: str, timeout: float | None = None) -> bool:
+    """等待某登录域的在途任务结束。
 
     返回 True 表示已结束（或本来就没有在途任务），False 表示等待超时。
     等待过程可被「停止」信号打断（抛 TaskStoppedException）。
+    timeout 为 None 时使用 LOGIN_WAIT_TIMEOUT。
     """
-    key = str(qn or "")
-    remain = timeout
+    k = str(key or "")
+    remain = LOGIN_WAIT_TIMEOUT if timeout is None else timeout
     while True:
-        with _QN_LOGIN_GUARD:
-            ev = _QN_LOGIN_EVENTS.get(key)
+        with _LOGIN_EVENTS_GUARD:
+            ev = _LOGIN_EVENTS.get(k)
         if ev is None:
             return True
-        if ev.wait(timeout=1.0):
+        step = 1.0 if remain is None else max(0.0, min(1.0, remain))
+        if ev.wait(timeout=step):
             return True
         if is_stopped():
             raise TaskStoppedException()
         if remain is not None:
-            remain -= 1.0
+            remain -= step
             if remain <= 0:
                 return False
+
+
+# ---- 千牛包装（保持原有 API 不变）----
+def qn_login_begin(qn: str) -> bool:
+    return login_begin(f"qn:{qn}")
+
+
+def qn_login_end(qn: str):
+    login_end(f"qn:{qn}")
+
+
+def qn_login_wait(qn: str, timeout: float | None = None) -> bool:
+    return login_wait(f"qn:{qn}", timeout)
+
+
+# ---- 雀手包装（新增：与千牛同一套「统一登录源」语义）----
+def qz_login_begin(qz: str) -> bool:
+    return login_begin(f"qz:{qz}")
+
+
+def qz_login_end(qz: str):
+    login_end(f"qz:{qz}")
+
+
+def qz_login_wait(qz: str, timeout: float | None = None) -> bool:
+    return login_wait(f"qz:{qz}", timeout)
 
 # 监听日志回调（除队列外，还可注册一个函数，用于调试/命令行）
 _LOG_LISTENERS = []
