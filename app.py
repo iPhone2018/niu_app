@@ -1714,6 +1714,10 @@ class App:
         """双击记录行：编辑核对结果与备注内容，并同步备注到订单。"""
         if self._copy_order_cell_if_dblclick(self.v_tree, event, "订单号"):
             return
+        # 双击「寄回地址 / 退货地址」列：复制该单元格文本（空值不复制）
+        if self._copy_cell_if_dblclick(
+                self.v_tree, event, ("寄回地址", "退货地址")):
+            return
         iid = self.v_tree.identify_row(event.y)
         if not iid:
             return
@@ -2189,6 +2193,10 @@ class App:
         """双击记录行：打开人工重做弹窗（输入新地址，单独更新该订单）。"""
         if self._copy_order_cell_if_dblclick(self.ur_tree, event, "订单号"):
             return
+        # 双击「千牛地址 / 雀手地址」列：复制该单元格文本（空值不复制）
+        if self._copy_cell_if_dblclick(
+                self.ur_tree, event, ("千牛地址", "雀手地址")):
+            return
         iid = self.ur_tree.identify_row(event.y)
         if not iid:
             return
@@ -2331,10 +2339,16 @@ class App:
             pass
 
     def _copy_order_cell_if_dblclick(self, tree, event, order_header: str) -> bool:
-        """若双击落在「订单号」列且非空，则复制其文本并提示，返回 True。
+        """兼容既有调用：双击「订单号」列复制。"""
+        return self._copy_cell_if_dblclick(tree, event, order_header,
+                                           label="订单号")
 
-        - 仅当单元格区域为 cell 且列名等于 order_header 时命中；
-        - 空值（或占位符 "-"）不复制，但仍返回 True 以吞掉该列的双击；
+    def _copy_cell_if_dblclick(self, tree, event, headers, label: str = "") -> bool:
+        """若双击落在 headers 指定的列且单元格非空，则复制其文本并提示。
+
+        - headers 可为单个列名，或列名元组/列表/集合；
+        - 仅当单元格区域为 cell 且列名命中 headers 时处理；
+        - 空值（或占位符 "-"）不写入剪贴板，但仍返回 True 以吞掉该列的双击；
         - 其他列返回 False，交回原有双击逻辑处理。
         """
         try:
@@ -2346,18 +2360,26 @@ class App:
                 return False
             cols = list(tree["columns"])
             idx = int(col[1:]) - 1
-            if not (0 <= idx < len(cols)) or cols[idx] != order_header:
+            if not (0 <= idx < len(cols)):
+                return False
+            targets = (headers if isinstance(headers, (tuple, list, set, frozenset))
+                       else (headers,))
+            if cols[idx] not in targets:
                 return False
             iid = tree.identify_row(event.y)
             if not iid:
                 return False
             text = tree.set(iid, col)
             text = "" if text is None else str(text).strip()
+            # 空数据：不复制、不报错，仅吞掉双击
             if not text or text == "-":
                 return True
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
-            self._flash_toast(event.x_root, event.y_root, f"已复制订单号：{text}")
+            # 长地址完整展示会撑爆提示框，这里只显示列名+简短预览
+            preview = text if len(text) <= 20 else text[:20] + "…"
+            self._flash_toast(event.x_root, event.y_root,
+                              f"已复制{label or cols[idx]}：{preview}")
             return True
         except tk.TclError:
             return False
