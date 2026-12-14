@@ -1022,6 +1022,8 @@ class App:
                                         f"{interval} 分钟后再次执行", "#0a7a2f"))
                     log(f"[更新] [*] 第 {round_no} 轮完成：成功 {total_s} | 失败 {total_f}，"
                         f"{interval} 分钟后再次执行...")
+                    # 每轮结束后刷新「更新记录」表格与店铺下拉，无需手动点「查询」
+                    self.root.after(0, self.query_update_records)
                     # 分钟级等待，期间每秒检查停止信号
                     for _ in range(interval * 60):
                         if upd_ev.wait(1) or STOP_EVENT.is_set():
@@ -1416,6 +1418,8 @@ class App:
     def query_verify(self):
         """按当前过滤条件查询当前页，按核对时间逆序。"""
         import math
+        # 先同步「店铺名称」下拉（保留当前选择），确保核对中新店铺即时可见
+        self._sync_shop_choice(self.vf_shop, address_verify.distinct_shops())
         flt = self._v_filters()
         self.v_total = address_verify.count_results(**flt)
         total_pages = max(1, math.ceil(self.v_total / self.v_page_size))
@@ -1998,6 +2002,22 @@ class App:
             self.ur_shop.set("全部")
         self._refresh_fail_reason_options()
 
+    def _sync_shop_choice(self, combo, shops):
+        """同步「店铺名称」下拉当前可选值，尽量保留已选中的店铺。
+
+        用于查询/翻页/运行后刷新等场景：若期间新产生记录（出现新店铺），
+        下拉能立即反映最新店铺集合；当前已选值仍有效则保持不变，
+        失效（店铺已无记录）才回退到「全部」。异常静默，避免影响主流程。
+        """
+        try:
+            current = combo.get()
+            values = ["全部"] + [s for s in (shops or []) if s]
+            combo["values"] = values
+            if current not in values:
+                combo.set("全部")
+        except Exception:
+            pass
+
     @staticmethod
     def _record_time_range(text: str) -> tuple[str, str]:
         now = datetime.now()
@@ -2073,6 +2093,8 @@ class App:
     def query_update_records(self):
         """按当前过滤条件查询当前页，按操作时间逆序。"""
         import math
+        # 先同步「店铺名称」下拉（保留当前选择），确保运行中新增记录/新店铺即时可见
+        self._sync_shop_choice(self.ur_shop, update_records.distinct_shops())
         self._refresh_fail_reason_options()
         flt = self._record_filters()
         self.ur_total = update_records.count_records(**flt)
@@ -2775,6 +2797,8 @@ class App:
     def query_diagnosis(self, module: str):
         import math
         st = self._diag[module]
+        # 先同步「店铺名称」下拉（保留当前选择），确保新店铺在查询/翻页时即时可见
+        self._sync_shop_choice(st["f_shop"], diagnosis.distinct_shops(module))
         flt = self._diag_filters(module)
         st["total"] = diagnosis.count_records(module, **flt)
         total_pages = max(1, math.ceil(st["total"] / st["page_size"]))
