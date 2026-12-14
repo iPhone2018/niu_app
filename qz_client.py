@@ -278,11 +278,28 @@ class QzClient:
         url = f"http://{config.QZ_HOST}/AutoOrder/getRefundList"
         headers = {**config.QZ_JSON_HEADERS,
                    "Referer": f"http://{config.QZ_HOST}/autoorder/refundNew2"}
+        # 表单需与页面 /autoorder/refundNew2 的查询参数保持一致（页面为全量提交）。
+        # 其中 status=WAIT_SELLER_CONFIRM_GOODS 对应「退款管理 → 待商家收货」tab
+        # 的 data-status；timeType=created 为页面的时间字段语义。二者缺一会导致
+        # 后端不按该状态过滤（实测缺少 timeType 时 status 被忽略）。
         form = [("relationShopIds[]", str(sid)) for sid in shop_ids]
         form.extend([
             ("refundId", ""), ("tid", ""), ("oid", ""),
             ("pn", str(page_num)), ("start", start_date), ("end", end_date),
             ("sync", "true"), ("isAutoOrdered", ""),
+            ("title", ""), ("memo", ""), ("orderUser", ""),
+            ("status", "WAIT_SELLER_CONFIRM_GOODS"),
+            ("targetRefundStatus", ""), ("goodsStatus", ""), ("sidNo", ""),
+            ("refundType", ""), ("dealFinish", "0"), ("speed_refund", ""),
+            ("newCloudOrder", "false"), ("printedCloudOrder", "false"),
+            ("waitPerfect", "false"), ("waitPerfectVal", ""),
+            ("waitDeal", "false"), ("platformIntervene", "false"),
+            ("sidChange", "false"), ("repeatSid", "false"), ("gtPayment", ""),
+            ("refundMemo", ""), ("memoType", "seller"), ("sellerMemo", ""),
+            ("targetOrderId", ""), ("isCloud", ""), ("address", ""),
+            ("numIid", ""), ("refundSort", ""), ("reason", ""),
+            ("isPinTui", ""), ("targetTimeOut", ""), ("timeType", "created"),
+            ("isDifferentAddresses", "false"), ("isQianNiuFaHuo", "0"),
         ])
         resp = request_with_retry(self.session, "POST", url, headers=headers,
                                   data=form, timeout=25)
