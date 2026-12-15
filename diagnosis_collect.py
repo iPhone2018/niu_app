@@ -52,14 +52,20 @@ def collect(pairs: list, module: str, start_ymd: str, end_ymd: str,
             log(f"[采集] [!] 千牛账号 {qn} 无可用 Cookie（未登录），跳过店铺 {shop}")
             continue
 
-        # 当天重复执行：先删除该店铺当天旧数据
+        # 同日再次采集：先快照当天已有记录（可能含用户人工修改的状态/备注），
+        # 删除当天旧数据后，新数据优先沿用快照值，避免人工修改被历史继承覆盖。
+        day_state = diagnosis.get_day_state(module, shop, crawl_date)
         removed = diagnosis.delete_day(module, shop, crawl_date)
         if removed:
-            log(f"[采集] [*] 店铺 {shop} 已清除当天旧数据 {removed} 条")
+            log(f"[采集] [*] 店铺 {shop} 已清除当天旧数据 {removed} 条"
+                f"（保留 {len(day_state)} 条状态/备注）")
 
         page = 1
         shop_written = 0
         total = 0
+        # 本轮该店铺已写入过的订单号：接口翻页排序不稳定时，同一订单可能
+        # 在第 2 页再次返回，这里在写库前直接过滤，从源头消除跨页重复。
+        seen_tids = set()
         while True:
             check_stop(scope)
             if not first_call:
@@ -75,20 +81,31 @@ def collect(pairs: list, module: str, start_ymd: str, end_ymd: str,
                 log(f"[采集] [!] 店铺 {shop} 第 {page} 页采集异常：{e}")
                 break
 
-            rows, total = diagnosis.extract_rows(module, data)
+            raw_rows, total = diagnosis.extract_rows(module, data)
+            # 跨页去重：仅首次出现的订单号进入本轮写入列表
+            rows = []
+            for r in raw_rows:
+                tid = r["order_tid"]
+                if tid:
+                    if tid in seen_tids:
+                        continue
+                    seen_tids.add(tid)
+                rows.append(r)
             written = diagnosis.save_rows(
-                module, shop, shop_id, qn, crawl_date, rows)
+                module, shop, shop_id, qn, crawl_date, rows,
+                keep_state=day_state)
             shop_written += written
             total_written += written
-            log(f"[采集] [*] 店铺 {shop} 第 {page} 页：解析 {len(rows)} 条，"
-                f"写入 {written} 条（累计 {shop_written}/{total}）")
+            log(f"[采集] [*] 店铺 {shop} 第 {page} 页：解析 {len(raw_rows)} 条，"
+                f"跨页去重后 {len(rows)} 条，写入 {written} 条"
+                f"（累计 {shop_written}/{total}）")
             if on_progress:
                 try:
                     on_progress(shop, page, len(rows), shop_written, total)
                 except Exception:
                     pass
 
-            if not rows or (total and page * page_size >= total):
+            if not raw_rows or (total and page * page_size >= total):
                 break
             page += 1
 

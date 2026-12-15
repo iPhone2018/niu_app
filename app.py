@@ -64,6 +64,11 @@ COLOR_DANGER_D = "#b91c1c"
 COLOR_TEXT = "#1f2937"
 COLOR_MUTED = "#64748b"
 COLOR_BORDER = "#d7dee8"
+# 勾选态：加深填充，和未勾选的空心方框形成明显对比
+COLOR_CHECK_ON = "#2563eb"
+# 鼠标点击行的高亮色（整行变红）
+COLOR_ROW_MARK = "#fecaca"
+COLOR_ROW_MARK_FG = "#7f1d1d"
 
 
 def _make_check_img(fill):
@@ -1222,7 +1227,7 @@ class App:
                                    show="tree headings", height=10, selectmode="none")
         # 勾选框图片：表头与行内共用同一套样式
         self.v_chk_img_off = _make_check_img(None)
-        self.v_chk_img_on = _make_check_img("#dbeafe")
+        self.v_chk_img_on = _make_check_img(COLOR_CHECK_ON)
 
         def toggle_page_check():
             if len(self._v_checked_ids()) >= len(self.v_tree.get_children()) and \
@@ -1250,6 +1255,8 @@ class App:
         tree_wrap.columnconfigure(0, weight=1)
         self.v_tree.tag_configure("even", background=COLOR_PANEL)
         self.v_tree.tag_configure("odd", background="#f7fafc")
+        self.v_tree.tag_configure("marked", background=COLOR_ROW_MARK,
+                                  foreground=COLOR_ROW_MARK_FG)
         self.v_tree.bind("<ButtonRelease-1>", self._on_verify_row_click)
         self.v_tree.bind("<Double-1>", self._on_verify_double_click)
         self._v_cell_tip = None
@@ -1730,10 +1737,34 @@ class App:
                 return
         self._destroy_tip(attr)
 
+    def _mark_tree_row(self, tree, iid: str):
+        """单击记录行：当前点击行整行变红；再次点击同一行取消红色。
+
+        仅改变整行背景，不影响行首勾选框图片与勾选状态。
+        """
+        if not iid or not tree.exists(iid):
+            return
+        tags = tree.item(iid, "tags") or ()
+        if isinstance(tags, str):
+            tags = (tags,)
+        if "marked" in tags:
+            # 再次点击同一行：取消该行红色，恢复奇偶底色
+            for idx, child in enumerate(tree.get_children()):
+                if child == iid:
+                    tree.item(child, tags=("odd" if idx % 2 else "even",))
+                    break
+            return
+        for idx, child in enumerate(tree.get_children()):
+            if child == iid:
+                tree.item(child, tags=("marked",))
+            else:
+                tree.item(child, tags=("odd" if idx % 2 else "even",))
+
     def _on_verify_row_click(self, event):
         iid = self.v_tree.identify_row(event.y)
         if not iid:
             return
+        self._mark_tree_row(self.v_tree, iid)
         col = self.v_tree.identify_column(event.x)
         # 勾选列用 tree 列（#0）承载，整列都是图片，region 为 "tree"
         if col == "#0":
@@ -1978,19 +2009,8 @@ class App:
                                     height=6, selectmode="none")
 
         # 方形复选框图片：表头与行内共用同一套样式
-        def _mk_check_img(fill):
-            img = tk.PhotoImage(width=16, height=16)
-            img.put("#94a3b8", to=(0, 0, 16, 16))
-            if fill:
-                img.put(fill, to=(2, 2, 14, 14))
-            else:
-                for x in range(2, 14):
-                    for y in range(2, 14):
-                        img.transparency_set(x, y, True)
-            return img
-
-        self._chk_img_off = _mk_check_img(None)             # 空心方框
-        self._chk_img_on = _mk_check_img("#dbeafe")         # 浅蓝填充
+        self._chk_img_off = _make_check_img(None)           # 空心方框
+        self._chk_img_on = _make_check_img(COLOR_CHECK_ON)  # 加深填充
 
         def toggle_page_check():
             if len(self._checked_ids()) >= len(self.ur_tree.get_children()) and \
@@ -2021,6 +2041,8 @@ class App:
         tree_wrap.columnconfigure(0, weight=1)
         self.ur_tree.tag_configure("even", background=COLOR_PANEL)
         self.ur_tree.tag_configure("odd", background="#f7fafc")
+        self.ur_tree.tag_configure("marked", background=COLOR_ROW_MARK,
+                                   foreground=COLOR_ROW_MARK_FG)
         # 点「选」列切换勾选；双击行打开人工重做弹窗
         self.ur_tree.bind("<ButtonRelease-1>", self._on_record_row_click)
         self.ur_tree.bind("<Double-1>", self._on_record_double_click)
@@ -2231,6 +2253,7 @@ class App:
         iid = self.ur_tree.identify_row(event.y)
         if not iid:
             return
+        self._mark_tree_row(self.ur_tree, iid)
         col = self.ur_tree.identify_column(event.x)
         # 勾选列用 tree 列（#0）承载，整列都是图片，region 为 "tree"
         if col == "#0":
@@ -2616,7 +2639,7 @@ class App:
                             height=10, selectmode="none")
         st["tree"] = tree
         st["chk_off"] = _make_check_img(None)
-        st["chk_on"] = _make_check_img("#dbeafe")
+        st["chk_on"] = _make_check_img(COLOR_CHECK_ON)
 
         def toggle_all():
             if (len(self._diag_checked(module)) >= len(tree.get_children())
@@ -2649,6 +2672,8 @@ class App:
         tree_wrap.columnconfigure(0, weight=1)
         tree.tag_configure("even", background=COLOR_PANEL)
         tree.tag_configure("odd", background="#f7fafc")
+        tree.tag_configure("marked", background=COLOR_ROW_MARK,
+                           foreground=COLOR_ROW_MARK_FG)
         tree.bind("<ButtonRelease-1>", lambda e: self._diag_row_click(module, e))
         tree.bind("<Double-1>", lambda e: self._diag_double_click(module, e))
         tree.bind("<Motion>", lambda e: self._show_cell_tip(
@@ -2916,6 +2941,7 @@ class App:
         iid = tree.identify_row(event.y)
         if not iid:
             return
+        self._mark_tree_row(tree, iid)
         col = tree.identify_column(event.x)
         if col == "#0":
             if iid in st["checked"]:
