@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 import requests
 
 import config, store
-from common import check_stop
+from common import TaskStoppedException, check_stop, safe_sleep
 from common import log as _base_log
 
 
@@ -41,6 +41,17 @@ REVIEW_TEXT = {
     REVIEW_APPROVED: "已通过",
     REVIEW_REJECTED: "已驳回",
 }
+
+# 备注内容过滤选项：既支持「有无备注」快速过滤（含空串），
+# 也支持直接输入关键字做模糊搜索（见 _memo_filter_sql）。
+MEMO_FILTER_ALL = "全部"
+MEMO_FILTER_NONE = "无备注"
+MEMO_FILTER_HAS = "有备注"
+MEMO_FILTER_OPTIONS = [MEMO_FILTER_ALL, MEMO_FILTER_NONE, MEMO_FILTER_HAS]
+
+# 备注写入后的回读确认：最多尝试次数与每次失败后的等待秒数
+MEMO_MAX_RETRY = 3
+MEMO_RETRY_DELAY = 1.0
 
 
 # ==================== 大模型异常 ====================
@@ -194,9 +205,27 @@ def cleanup_results(days: int = config.RECORD_KEEP_DAYS):
         conn.close()
 
 
+def _memo_filter_sql(memo: str) -> tuple[str, list]:
+    """备注内容过滤条件。
+
+    - 空 / 全部：不过滤
+    - 无备注：备注为空串或纯空白（支持空串过滤查询）
+    - 有备注：备注非空
+    - 其它文本：按关键字模糊搜索备注内容
+    """
+    m = str(memo or "").strip()
+    if m in ("", MEMO_FILTER_ALL):
+        return "", []
+    if m in (MEMO_FILTER_NONE, "无", "空", "无备注内容"):
+        return " AND COALESCE(TRIM(memo),'')=''", []
+    if m in (MEMO_FILTER_HAS, "有", "有备注内容"):
+        return " AND COALESCE(TRIM(memo),'')<>''", []
+    return " AND COALESCE(memo,'') LIKE ?", [f"%{m}%"]
+
+
 def _where(shop: str = "", result: str = "", review_status: str = "",
            time_range: str = "", qz: str = "",
-           tid_keyword: str = "") -> tuple[str, list]:
+           tid_keyword: str = "", memo: str = "") -> tuple[str, list]:
     sql = " FROM results WHERE 1=1"
     params: list = []
     if qz:
@@ -208,6 +237,9 @@ def _where(shop: str = "", result: str = "", review_status: str = "",
     if tid_keyword:
         sql += " AND tid LIKE ?"
         params.append(f"%{tid_keyword}%")
+    memo_sql, memo_params = _memo_filter_sql(memo)
+    sql += memo_sql
+    params.extend(memo_params)
     if result:
         sql += " AND result=?"
         params.append(result)
@@ -242,9 +274,10 @@ def distinct_shops() -> list:
 
 def query_results(*, shop: str = "", result: str = "", review_status: str = "",
                   time_range: str = "", qz: str = "", tid_keyword: str = "",
-                  limit: int = 50, offset: int = 0) -> list:
+                  memo: str = "", limit: int = 50, offset: int = 0) -> list:
     """多条件查询，按核对时间逆序分页返回 dict 列表（含记录 id）。"""
-    where, params = _where(shop, result, review_status, time_range, qz, tid_keyword)
+    where, params = _where(shop, result, review_status, time_range, qz,
+                           tid_keyword, memo)
     sql = ("SELECT id,qz,shop,tid,refund_id,merchant_addr,upstream_addr,"
            "result,memo,noted,review_status,review_time,review_note,ts"
            + where + " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?")
@@ -266,8 +299,10 @@ def query_results(*, shop: str = "", result: str = "", review_status: str = "",
 
 
 def count_results(*, shop: str = "", result: str = "", review_status: str = "",
-                  time_range: str = "", qz: str = "", tid_keyword: str = "") -> int:
-    where, params = _where(shop, result, review_status, time_range, qz, tid_keyword)
+                  time_range: str = "", qz: str = "", tid_keyword: str = "",
+                  memo: str = "") -> int:
+    where, params = _where(shop, result, review_status, time_range, qz,
+                           tid_keyword, memo)
     conn = _db()
     try:
         row = conn.execute("SELECT COUNT(*) AS n" + where, params).fetchone()
@@ -313,14 +348,64 @@ def batch_review(ids: list, status: str, note: str = "") -> int:
         conn.close()
 
 
-def update_result_and_memo(rid: int, result: str, memo: str) -> bool:
-    """人工修改某条记录的核对结果与备注内容（本地落库）。"""
+def update_result_and_memo(rid: int, result: str, memo: str,
+                           noted: bool | None = None) -> bool:
+    """人工修改某条记录的核对结果与备注内容（本地落库）。
+
+    noted 传入时同步更新「备注已生效」标记；不传则按 memo 是否有值推断。
+    """
+    if noted is None:
+        noted = bool(str(memo or "").strip())
     conn = _db()
     try:
-        conn.execute("UPDATE results SET result=?, memo=? WHERE id=?",
-                     (result, memo, int(rid)))
+        conn.execute(
+            "UPDATE results SET result=?, memo=?, noted=? WHERE id=?",
+            (result, memo, 1 if noted else 0, int(rid)))
         conn.commit()
         return True
+    finally:
+        conn.close()
+
+
+def consistent_tids(qz: str, shop: str) -> set:
+    """库中「核对结果=一致」的订单号集合（供任务完成后的备注补写使用）。"""
+    tids = set()
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT tid FROM results"
+            " WHERE qz=? AND shop=? AND result='一致'", (qz, shop)).fetchall()
+        tids |= {str(r[0]) for r in rows if r[0] is not None}
+    finally:
+        conn.close()
+    return tids
+
+
+def get_memo_by_tid(qz: str, shop: str, tid: str) -> str | None:
+    """取该订单最近一条核对记录的本地备注内容；无记录返回 None。"""
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT memo FROM results WHERE qz=? AND shop=? AND tid=?"
+            " ORDER BY ts DESC, id DESC LIMIT 1",
+            (qz, shop, str(tid))).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return row[0] or ""
+
+
+def update_memo_by_tid(qz: str, shop: str, tid: str, memo: str,
+                       noted: bool = True) -> int:
+    """把该订单所有核对记录的本地备注内容更新为 memo，返回更新条数。"""
+    conn = _db()
+    try:
+        cur = conn.execute(
+            "UPDATE results SET memo=?, noted=? WHERE qz=? AND shop=? AND tid=?",
+            (memo, 1 if noted else 0, qz, shop, str(tid)))
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
@@ -339,13 +424,81 @@ def _apply_refund_memo(client, qz: str, refund_id: str, memo: str) -> bool:
     return bool(client.update_refund_memo(refund_id, memo or ""))
 
 
-def push_memo(qz: str, refund_id: str, memo: str) -> bool:
-    """调用雀手「处理备注更新」接口，把备注内容同步到该订单。"""
+def _read_refund_item(client, shop_ids: list, tid: str, refund_id: str,
+                      start_date: str, end_date: str):
+    """按订单号回读雀手退款单（仅「待商家收货」），返回 (found, item)。"""
+    page = 1
+    total_pages = 1
+    while page <= total_pages:
+        check_stop()
+        data = client.get_refund_list(shop_ids, start_date, end_date, page,
+                                      tid=str(tid))
+        if data is None:
+            return False, None
+        items = data.get("res") or []
+        same_tid = [it for it in items
+                    if str(_pick(it, "tid", "tidStr")) == str(tid)]
+        # 优先按 refundId 精确匹配，避免同一订单多条退款记录时读错
+        for it in same_tid:
+            if str(_pick(it, "refundId", "refundIdStr")) == str(refund_id):
+                return True, it
+        if same_tid:
+            return True, same_tid[0]
+        try:
+            total_pages = int(data.get("pnCount") or 1)
+        except Exception:
+            total_pages = 1
+        page += 1
+    return False, None
+
+
+def read_refund_memo(client, shop_ids: list, tid: str, refund_id: str,
+                     start_date: str = "", end_date: str = ""):
+    """回读雀手该退款单的处理备注，返回 (found, memo_text)。"""
+    found, item = _read_refund_item(client, shop_ids, tid, refund_id,
+                                    start_date, end_date)
+    if not found or item is None:
+        return False, ""
+    return True, _refund_memo_text(item)
+
+
+def push_memo_verified(client, qz: str, shop_ids: list, tid: str,
+                       refund_id: str, memo: str, start_date: str = "",
+                       end_date: str = "",
+                       max_retry: int = MEMO_MAX_RETRY) -> bool:
+    """写入备注并回读确认。
+
+    只有「接口返回成功 且 回读内容等于写入内容」才算成功；否则最多重试
+    max_retry 次，全部失败返回 False（调用方按失败处理，备注落空串）。
+    """
+    want = str(memo or "")
+    for attempt in range(1, max_retry + 1):
+        check_stop()
+        ok = _apply_refund_memo(client, qz, refund_id, want)
+        found, got = read_refund_memo(client, shop_ids, tid, refund_id,
+                                      start_date, end_date)
+        if ok and found and got == want:
+            log(f"[*] 备注已回读确认：订单 {tid} 退款单 {refund_id} 备注={want!r}")
+            return True
+        detail = f"回读={got!r}" if found else "退款单未查询到，无法回读"
+        log(f"[!] 备注回读未确认（第 {attempt}/{max_retry} 次）：订单 {tid} "
+            f"退款单 {refund_id} 接口ok={ok} {detail} 期望={want!r}")
+        if attempt < max_retry:
+            safe_sleep(MEMO_RETRY_DELAY)
+    return False
+
+
+def push_memo(qz: str, refund_id: str, memo: str, shop: str = "", tid: str = "",
+              start_date: str = "", end_date: str = "") -> bool:
+    """人工编辑备注：先推送并回读确认，成功后才由调用方落库。
+
+    shop/tid 用于回读定位；缺失时退化为单次写入（无法回读确认）。
+    """
     if not refund_id:
+        log(f"[!] 备注同步失败：订单 {tid or '-'} 缺少 refundId，无法更新雀手备注")
         return False
     if MOCK_MEMO_UPDATE:
-        log(f"[MOCK] 跳过备注同步接口：雀手={qz} 退款单={refund_id} "
-            f"备注={memo!r}")
+        log(f"[MOCK] 跳过备注同步接口：雀手={qz} 退款单={refund_id} 备注={memo!r}")
         return True
     from qz_client import QzClient
     client = QzClient.from_store(qz)
@@ -353,8 +506,18 @@ def push_memo(qz: str, refund_id: str, memo: str) -> bool:
         log(f"[!] 备注同步失败：雀手 {qz} 登录已失效")
         return False
     log(f"[*] 调用备注更新接口入参：雀手={qz} 退款单={refund_id} 备注={memo!r}")
-    ok = _apply_refund_memo(client, qz, refund_id, memo)
-    log(f"[*] 备注更新接口返回：ok={ok}")
+    shop_ids = _resolve_shop_ids(client, qz, shop) if shop else []
+    if not (shop_ids and tid):
+        log(f"[!] 缺少回读上下文（店铺/订单号），仅执行写入不校验回读："
+            f"订单 {tid or '-'} 退款单 {refund_id}")
+        return _apply_refund_memo(client, qz, refund_id, memo or "")
+    if not start_date:
+        start_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    if not end_date:
+        end_date = datetime.now().strftime("%Y-%m-%d")
+    ok = push_memo_verified(client, qz, shop_ids, tid, refund_id, memo,
+                            start_date, end_date)
+    log(f"[*] 备注更新接口返回（含回读校验）：ok={ok}")
     return ok
 
 
@@ -611,7 +774,8 @@ def _verify_one_shop(qz: str, shop: str, start_date: str, end_date: str,
 
             consistent, reason = compare_addresses(merchant_addr, upstream_addr)
             if consistent:
-                ok = _apply_refund_memo(client, qz, refund_id, "1")
+                ok = push_memo_verified(client, qz, shop_ids, tid, refund_id, "1",
+                                        start_date, end_date)
                 append_result(qz, shop, tid, merchant_addr, upstream_addr,
                               "一致", ok, reason,
                               refund_id=refund_id, memo=("1" if ok else ""))
@@ -619,7 +783,9 @@ def _verify_one_shop(qz: str, shop: str, start_date: str, end_date: str,
                     stats["noted"] += 1
                     log(f"[+] {qz}/{shop} 订单 {tid} 地址一致，已更新备注=1（{reason}）")
                 else:
-                    log(f"[!] {qz}/{shop} 订单 {tid} 地址一致，但备注更新失败（{reason}）")
+                    stats["memo_unconfirmed"] = stats.get("memo_unconfirmed", 0) + 1
+                    log(f"[!] {qz}/{shop} 订单 {tid} 地址一致，但备注更新失败"
+                        f"（重试 {MEMO_MAX_RETRY} 次仍未回读确认，备注内容落空串；{reason}）")
             else:
                 append_result(qz, shop, tid, merchant_addr, upstream_addr,
                               "不一致", False, reason,
@@ -629,6 +795,106 @@ def _verify_one_shop(qz: str, shop: str, start_date: str, end_date: str,
             done.add(str(tid))
             stats["checked"] += 1
         page += 1
+
+
+def _fetch_waiting_items(client, shop_ids: list, start_date: str,
+                         end_date: str) -> list | None:
+    """分页拉取「待商家收货」全部退款单；任一分页失败返回 None。"""
+    items = []
+    page = 1
+    total_pages = 1
+    while page <= total_pages:
+        check_stop()
+        data = client.get_refund_list(shop_ids, start_date, end_date, page)
+        if data is None:
+            return None
+        items.extend(data.get("res") or [])
+        try:
+            total_pages = int(data.get("pnCount") or 1)
+        except Exception:
+            total_pages = 1
+        page += 1
+    return items
+
+
+def _reconcile_one_shop(qz: str, shop: str, start_date: str, end_date: str,
+                        stats: dict):
+    from qz_client import QzClient
+
+    client = QzClient.from_store(qz)
+    if not client.ensure_alive():
+        log(f"[!] 备注补写：雀手账号 {qz} 登录已失效，跳过 {qz}/{shop}")
+        stats["failed_shop"] += 1
+        return
+    shop_ids = _resolve_shop_ids(client, qz, shop)
+    if not shop_ids:
+        log(f"[!] 备注补写：{qz}/{shop} 无法获取 shopId，跳过（请先同步店铺）")
+        stats["failed_shop"] += 1
+        return
+    items = _fetch_waiting_items(client, shop_ids, start_date, end_date)
+    if items is None:
+        log(f"[!] 备注补写：{qz}/{shop} 待商家收货列表拉取失败，跳过该店铺")
+        stats["failed_shop"] += 1
+        return
+
+    consistent = consistent_tids(qz, shop)
+    log(f"[*] 备注补写：{qz}/{shop} 待商家收货 {len(items)} 笔，"
+        f"库中核对一致 {len(consistent)} 笔")
+    for item in items:
+        check_stop()
+        tid = _pick(item, "tid", "tidStr")
+        refund_id = _pick(item, "refundId", "refundIdStr")
+        stats["scanned"] += 1
+        if not tid or str(tid) not in consistent:
+            continue
+        stats["matched"] += 1
+        # 雀手订单已有备注内容 → 跳过
+        if _refund_memo_text(item):
+            stats["skipped"] += 1
+            continue
+        if not refund_id:
+            stats["failed"] += 1
+            log(f"[!] 备注补写：{qz}/{shop} 订单 {tid} 缺少 refundId，无法更新")
+            continue
+        desired = (get_memo_by_tid(qz, shop, tid) or "").strip() or "1"
+        ok = push_memo_verified(client, qz, shop_ids, tid, refund_id, desired,
+                                start_date, end_date)
+        if ok:
+            update_memo_by_tid(qz, shop, tid, desired, noted=True)
+            stats["updated"] += 1
+            log(f"[+] 备注补写成功：{qz}/{shop} 订单 {tid} 备注={desired!r}")
+        else:
+            stats["failed"] += 1
+            log(f"[!] 备注补写失败：{qz}/{shop} 订单 {tid} 重试 {MEMO_MAX_RETRY} "
+                f"次仍未回读确认")
+
+
+def reconcile_memos(pairs: list, start_date: str, end_date: str):
+    """地址核对任务完成后的备注补写校验。
+
+    拉取所有「待商家收货」退款单，与库中「核对结果=一致」的订单号比对：
+    - 雀手已有备注内容 → 跳过；
+    - 雀手无备注 → 取库中备注内容（为空则用 "1"）写入雀手并回读确认，
+      最多重试 MEMO_MAX_RETRY 次；确认成功才把库中备注更新为该值。
+    """
+    if not pairs:
+        return
+    total = {"scanned": 0, "matched": 0, "skipped": 0,
+             "updated": 0, "failed": 0, "failed_shop": 0}
+    log("[*] 开始备注补写校验（待商家收货订单 vs 库中核对一致记录）")
+    for qz, shop in pairs:
+        check_stop()
+        try:
+            _reconcile_one_shop(qz, shop, start_date, end_date, total)
+        except TaskStoppedException:
+            raise
+        except Exception as e:
+            total["failed_shop"] += 1
+            log(f"[!] {qz}/{shop} 备注补写异常: {e}")
+    log(f"[*] 备注补写校验完成：扫描 {total['scanned']} 笔，"
+        f"命中核对一致 {total['matched']} 笔，雀手已有备注跳过 {total['skipped']} 笔，"
+        f"补写确认成功 {total['updated']} 笔，补写失败 {total['failed']} 笔，"
+        f"店铺异常 {total['failed_shop']} 个")
 
 
 def run_verify(pairs: list, start_date: str, end_date: str):
@@ -650,7 +916,8 @@ def run_verify(pairs: list, start_date: str, end_date: str):
             "地址一致性判断仅支持大模型，请先在「大模型配置」中填写 base_url 与 api_key")
 
     total = {"checked": 0, "noted": 0, "diff": 0, "skipped": 0,
-             "failed": 0, "unverifiable": 0, "memo_skipped": 0}
+             "failed": 0, "unverifiable": 0, "memo_skipped": 0,
+             "memo_unconfirmed": 0}
     log(f"[*] 地址核对开始，共 {len(pairs)} 个店铺")
     for qz, shop in pairs:
         check_stop()
@@ -665,5 +932,8 @@ def run_verify(pairs: list, start_date: str, end_date: str):
     log(f"[*] 地址核对完成：新核对 {total['checked']} 笔，"
         f"一致并备注 {total['noted']} 笔，不一致 {total['diff']} 笔，"
         f"已有备注跳过 {total.get('memo_skipped', 0)} 笔，"
+        f"备注回读未确认 {total.get('memo_unconfirmed', 0)} 笔，"
         f"无法核对 {total.get('unverifiable', 0)} 笔（地址缺失，仅记日志不落库），"
         f"跳过 {total['skipped']} 笔，失败 {total['failed']} 项")
+    # 本轮核对任务完成后，对「待商家收货」中库内核对一致的订单做备注补写校验
+    reconcile_memos(pairs, start_date, end_date)

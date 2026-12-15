@@ -1179,6 +1179,13 @@ class App:
         _lab("订单号", 1, 2)
         self.vf_tid = ttk.Entry(filt)
         self.vf_tid.grid(row=1, column=3, padx=(0, 24), pady=4, sticky=tk.EW)
+        _lab("备注内容", 1, 4)
+        # 备注内容：可选「全部 / 无备注 / 有备注」，也可直接输入关键字做模糊搜索
+        self.vf_memo = ttk.Combobox(
+            filt, values=address_verify.MEMO_FILTER_OPTIONS, state="normal")
+        self.vf_memo.set(address_verify.MEMO_FILTER_ALL)
+        self.vf_memo.grid(row=1, column=5, pady=4, sticky=tk.EW)
+        self.vf_memo.bind("<Return>", lambda _e: self.reset_and_query_verify())
 
         # 第三行：左侧批量审核按钮，右侧查询按钮
         btn_row = ttk.Frame(filt)
@@ -1458,9 +1465,11 @@ class App:
         time_range = "" if time_range in ("", "全部") else time_range
         shop = self.vf_shop.get()
         shop = "" if shop in ("", "全部") else shop
+        memo = self.vf_memo.get().strip()
+        memo = "" if memo in ("", address_verify.MEMO_FILTER_ALL) else memo
         return dict(shop=shop, result=result,
                     review_status=review, time_range=time_range,
-                    tid_keyword=self.vf_tid.get().strip())
+                    tid_keyword=self.vf_tid.get().strip(), memo=memo)
 
     def query_verify(self):
         """按当前过滤条件查询当前页，按核对时间逆序。"""
@@ -1846,18 +1855,29 @@ class App:
             # 备注内容原样使用编辑框输入；未输入时即为空字符串 ""
             sync_memo = new_memo
             top.destroy()
-            address_verify.update_result_and_memo(rec["id"], new_result, sync_memo)
-            log(f"[+] 核对记录 {rec['id']} 已修改：结果={new_result}，备注={sync_memo!r}")
-            # 点击「确定并同步备注」后同步备注到订单（异步执行，不阻塞界面）
+            rec_id = rec["id"]
             refund_id = rec.get("refund_id") or ""
             qz = rec.get("qz") or ""
+            shop = rec.get("shop") or ""
+            tid = rec.get("tid") or ""
+            self.ve_status.config(
+                text=f"正在同步订单 {tid} 备注并回读校验…", fg="#666")
 
+            # 先推送并回读确认成功，再落库；未确认成功则备注内容落空串
             def work():
-                ok = address_verify.push_memo(qz, refund_id, sync_memo)
+                ok = address_verify.push_memo(
+                    qz, refund_id, sync_memo, shop=shop, tid=tid)
+                memo_saved = sync_memo if ok else ""
+                address_verify.update_result_and_memo(
+                    rec_id, new_result, memo_saved, noted=ok)
                 if ok:
-                    log(f"[+] 订单 {rec['tid']} 备注已同步：{sync_memo!r}")
+                    log(f"[+] 核对记录 {rec_id} 已修改：结果={new_result}，"
+                        f"备注={memo_saved!r}（回读确认成功）")
+                    log(f"[+] 订单 {tid} 备注已同步：{memo_saved!r}")
                 else:
-                    log(f"[!] 订单 {rec['tid']} 备注同步失败（refund_id={refund_id}）")
+                    log(f"[!] 核对记录 {rec_id} 已修改：结果={new_result}，备注=空串"
+                        f"（重试 {address_verify.MEMO_MAX_RETRY} 次仍未确认，"
+                        f"refund_id={refund_id}）")
                 self.root.after(0, self.query_verify)
 
             threading.Thread(target=work, daemon=True).start()

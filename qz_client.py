@@ -258,14 +258,17 @@ class QzClient:
 
     # ---------- 退款管理（模块三）----------
     def get_refund_list(self, shop_ids: list, start_date: str, end_date: str,
-                        page_num: int = 1) -> dict | None:
+                        page_num: int = 1, tid: str = "") -> dict | None:
         """退款管理列表。每项含 address(商家订单)、refundInfoAddress(上家订单)、
-        sellerNick、shopId、tid、refundId、targetOrderId、refundMemo 等。"""
-        data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num)
+        sellerNick、shopId、tid、refundId、targetOrderId、refundMemo 等。
+
+        tid 非空时按订单号定向查询（用于备注写入后的回读校验）。
+        """
+        data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid)
         # 接口中途会话失效同样静默重登后重试一次，避免退款列表被静默清空
         if isinstance(data, dict) and not data.get("isOk") and self._relogin_if_expired():
             log("[*] 雀手退款接口会话失效，已自动重登，重试本次查询...")
-            data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num)
+            data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid)
         if not isinstance(data, dict):
             return None
         if not data.get("isOk"):
@@ -274,7 +277,7 @@ class QzClient:
         return data
 
     def _get_refund_list_once(self, shop_ids: list, start_date: str, end_date: str,
-                              page_num: int = 1) -> dict | None:
+                              page_num: int = 1, tid: str = "") -> dict | None:
         url = f"http://{config.QZ_HOST}/AutoOrder/getRefundList"
         headers = {**config.QZ_JSON_HEADERS,
                    "Referer": f"http://{config.QZ_HOST}/autoorder/refundNew2"}
@@ -284,7 +287,7 @@ class QzClient:
         # 后端不按该状态过滤（实测缺少 timeType 时 status 被忽略）。
         form = [("relationShopIds[]", str(sid)) for sid in shop_ids]
         form.extend([
-            ("refundId", ""), ("tid", ""), ("oid", ""),
+            ("refundId", ""), ("tid", str(tid or "")), ("oid", ""),
             ("pn", str(page_num)), ("start", start_date), ("end", end_date),
             ("sync", "true"), ("isAutoOrdered", ""),
             ("title", ""), ("memo", ""), ("orderUser", ""),
