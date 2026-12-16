@@ -10,6 +10,14 @@ from common import (TaskStoppedException, check_stop, log, qz_login_begin,
                     qz_login_end, qz_login_wait, request_with_retry, safe_sleep)
 
 
+# 退款列表接口遇 5xx（如 nginx 502 网关错误）时的额外重试。
+# request_with_retry 只处理网络异常，5xx 是正常 HTTP 响应，需在此显式退避重试。
+# 指数退避：4s/8s/16s/32s/64s（共 6 次尝试、5 段等待，尝试点约 0/4/12/28/60/124s，
+# 可跨过约 2 分钟量级的上游故障）。
+QZ_REFUND_5XX_MAX_RETRY = 6
+QZ_REFUND_5XX_DELAY = 4.0
+
+
 class QzClient:
     def __init__(self, session: requests.Session | None = None):
         self.session = session or requests.Session()
@@ -258,17 +266,21 @@ class QzClient:
 
     # ---------- 退款管理（模块三）----------
     def get_refund_list(self, shop_ids: list, start_date: str, end_date: str,
-                        page_num: int = 1, tid: str = "") -> dict | None:
+                        page_num: int = 1, tid: str = "",
+                        status: str = "WAIT_SELLER_CONFIRM_GOODS") -> dict | None:
         """退款管理列表。每项含 address(商家订单)、refundInfoAddress(上家订单)、
         sellerNick、shopId、tid、refundId、targetOrderId、refundMemo 等。
 
-        tid 非空时按订单号定向查询（用于备注写入后的回读校验）。
+        tid 非空时按订单号定向查询（用于备注写入后的回读校验）；
+        status 默认「待商家收货」，传空串表示不限退款状态（回读已流转订单用）。
         """
-        data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid)
+        data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid,
+                                          status)
         # 接口中途会话失效同样静默重登后重试一次，避免退款列表被静默清空
         if isinstance(data, dict) and not data.get("isOk") and self._relogin_if_expired():
             log("[*] 雀手退款接口会话失效，已自动重登，重试本次查询...")
-            data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid)
+            data = self._get_refund_list_once(shop_ids, start_date, end_date, page_num, tid,
+                                              status)
         if not isinstance(data, dict):
             return None
         if not data.get("isOk"):
@@ -277,7 +289,8 @@ class QzClient:
         return data
 
     def _get_refund_list_once(self, shop_ids: list, start_date: str, end_date: str,
-                              page_num: int = 1, tid: str = "") -> dict | None:
+                              page_num: int = 1, tid: str = "",
+                              status: str = "WAIT_SELLER_CONFIRM_GOODS") -> dict | None:
         url = f"http://{config.QZ_HOST}/AutoOrder/getRefundList"
         headers = {**config.QZ_JSON_HEADERS,
                    "Referer": f"http://{config.QZ_HOST}/autoorder/refundNew2"}
@@ -291,7 +304,7 @@ class QzClient:
             ("pn", str(page_num)), ("start", start_date), ("end", end_date),
             ("sync", "true"), ("isAutoOrdered", ""),
             ("title", ""), ("memo", ""), ("orderUser", ""),
-            ("status", "WAIT_SELLER_CONFIRM_GOODS"),
+            ("status", status or ""),
             ("targetRefundStatus", ""), ("goodsStatus", ""), ("sidNo", ""),
             ("refundType", ""), ("dealFinish", "0"), ("speed_refund", ""),
             ("newCloudOrder", "false"), ("printedCloudOrder", "false"),
@@ -304,9 +317,30 @@ class QzClient:
             ("isPinTui", ""), ("targetTimeOut", ""), ("timeType", "created"),
             ("isDifferentAddresses", "false"), ("isQianNiuFaHuo", "0"),
         ])
-        resp = request_with_retry(self.session, "POST", url, headers=headers,
-                                  data=form, timeout=25)
-        if resp is None:
+        # 5xx（nginx 502 等）是正常 HTTP 响应、不会触发 request_with_retry，
+        # 这里显式退避重试，避免一次网关抖动就把整轮查询判为失败。
+        resp = None
+        attempt = 0
+        while attempt < QZ_REFUND_5XX_MAX_RETRY:
+            attempt += 1
+            resp = request_with_retry(self.session, "POST", url, headers=headers,
+                                      data=form, timeout=25)
+            if resp is None:
+                return None
+            if resp.status_code < 500:
+                break
+            if attempt < QZ_REFUND_5XX_MAX_RETRY:
+                # 指数退避：4s/8s/16s/32s/64s
+                wait = QZ_REFUND_5XX_DELAY * (2 ** (attempt - 1))
+                log(f"    [!] 退款列表网关错误 {resp.status_code}"
+                    f"（{attempt}/{QZ_REFUND_5XX_MAX_RETRY}），{wait:g}s 后重试")
+                safe_sleep(wait)
+            else:
+                log(f"    [!] 退款列表网关错误 {resp.status_code}"
+                    f"（{attempt}/{QZ_REFUND_5XX_MAX_RETRY}），不再重试")
+        if resp is None or resp.status_code >= 500:
+            status = resp.status_code if resp is not None else "-"
+            log(f"[!] 退款列表连续 {attempt} 次网关错误（最后一次 {status}），放弃本次查询")
             return None
         safe_sleep(0.3)
         check_stop()

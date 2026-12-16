@@ -1089,7 +1089,7 @@ class App:
 
     # ==================== 地址核对页签 ====================
     V_COLS = ("店铺名称", "订单号", "寄回地址", "退货地址",
-              "核对结果", "备注内容", "核对时间", "审核状态")
+              "核对结果", "备注内容", "回读结果", "核对时间", "审核状态")
 
     def _build_verify_tab(self):
         f = self.tab_verify
@@ -1187,9 +1187,17 @@ class App:
         self.vf_memo.grid(row=1, column=5, pady=4, sticky=tk.EW)
         self.vf_memo.bind("<Return>", lambda _e: self.reset_and_query_verify())
 
-        # 第三行：左侧批量审核按钮，右侧查询按钮
+        # 第三行：回读结果（下拉过滤）
+        _lab("回读结果", 2, 0)
+        self.vf_readback = ttk.Combobox(
+            filt, state="readonly",
+            values=address_verify.READBACK_FILTER_OPTIONS)
+        self.vf_readback.set(address_verify.READBACK_FILTER_ALL)
+        self.vf_readback.grid(row=2, column=1, padx=(0, 24), pady=4, sticky=tk.EW)
+
+        # 第四行：左侧批量审核按钮，右侧查询按钮
         btn_row = ttk.Frame(filt)
-        btn_row.grid(row=2, column=0, columnspan=6, pady=(8, 0), sticky=tk.EW)
+        btn_row.grid(row=3, column=0, columnspan=6, pady=(8, 0), sticky=tk.EW)
         ttk.Button(btn_row, text="批量通过", command=self.verify_batch_approve,
                    style="Accent.TButton").pack(side=tk.LEFT)
         ttk.Button(btn_row, text="批量驳回", command=self.verify_batch_reject,
@@ -1247,7 +1255,7 @@ class App:
                             command=toggle_page_check)
         self.v_tree.column("#0", width=44, minwidth=44, stretch=False, anchor=tk.CENTER)
         col_w = 150
-        center_cols = {"核对结果", "核对时间", "审核状态"}
+        center_cols = {"核对结果", "回读结果", "核对时间", "审核状态"}
         for c in self.V_COLS:
             self.v_tree.heading(c, text=c, anchor=tk.CENTER)
             self.v_tree.column(c, width=col_w, minwidth=90, stretch=True,
@@ -1467,9 +1475,13 @@ class App:
         shop = "" if shop in ("", "全部") else shop
         memo = self.vf_memo.get().strip()
         memo = "" if memo in ("", address_verify.MEMO_FILTER_ALL) else memo
+        readback = self.vf_readback.get().strip()
+        readback = ("" if readback in ("", address_verify.READBACK_FILTER_ALL)
+                    else readback)
         return dict(shop=shop, result=result,
                     review_status=review, time_range=time_range,
-                    tid_keyword=self.vf_tid.get().strip(), memo=memo)
+                    tid_keyword=self.vf_tid.get().strip(), memo=memo,
+                    readback=readback)
 
     def query_verify(self):
         """按当前过滤条件查询当前页，按核对时间逆序。"""
@@ -1501,8 +1513,9 @@ class App:
                 image=(self.v_chk_img_on if iid in self.v_checked
                        else self.v_chk_img_off),
                 values=(r["shop"], r["tid"], r["merchant_addr"],
-                        r["upstream_addr"], r["result"], r["memo"], r["ts"],
-                        review_text),
+                        r["upstream_addr"], r["result"], r["memo"],
+                        (r.get("readback") or address_verify.READBACK_NONE),
+                        r["ts"], review_text),
                 tags=tuple(tags))
         checked_n = len(self._v_checked_ids())
         self.v_page_no.config(text=f"第 {self.v_page}/{total_pages} 页")
@@ -1863,19 +1876,21 @@ class App:
             self.ve_status.config(
                 text=f"正在同步订单 {tid} 备注并回读校验…", fg="#666")
 
-            # 先推送并回读确认成功，再落库；未确认成功则备注内容落空串
+            # 先推送并回读确认，再把备注与「回读结果」一并落库
             def work():
-                ok = address_verify.push_memo(
+                ok, rb_status, rb_value = address_verify.push_memo_detail(
                     qz, refund_id, sync_memo, shop=shop, tid=tid)
                 memo_saved = sync_memo if ok else ""
                 address_verify.update_result_and_memo(
-                    rec_id, new_result, memo_saved, noted=ok)
+                    rec_id, new_result, memo_saved, noted=ok,
+                    readback=rb_status, readback_value=rb_value)
                 if ok:
                     log(f"[+] 核对记录 {rec_id} 已修改：结果={new_result}，"
-                        f"备注={memo_saved!r}（回读确认成功）")
+                        f"备注={memo_saved!r}，回读结果={rb_status}")
                     log(f"[+] 订单 {tid} 备注已同步：{memo_saved!r}")
                 else:
-                    log(f"[!] 核对记录 {rec_id} 已修改：结果={new_result}，备注=空串"
+                    log(f"[!] 核对记录 {rec_id} 已修改：结果={new_result}，备注=空串，"
+                        f"回读结果={rb_status}"
                         f"（重试 {address_verify.MEMO_MAX_RETRY} 次仍未确认，"
                         f"refund_id={refund_id}）")
                 self.root.after(0, self.query_verify)
@@ -2404,7 +2419,9 @@ class App:
                     r["review_status"], r["review_status"])
                 data.append((
                     r["shop"], r["tid"], r["merchant_addr"], r["upstream_addr"],
-                    r["result"], r["memo"], r["ts"], review_text))
+                    r["result"], r["memo"],
+                    (r.get("readback") or address_verify.READBACK_NONE),
+                    r["ts"], review_text))
             path = self._ask_export_path(
                 f"地址核对记录_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
             if not path:
